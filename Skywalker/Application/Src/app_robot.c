@@ -1685,10 +1685,15 @@ void ChassisTaskLoop(void) {
   float wz = StandardClamp(
       StandardChassisYawRateCommand() / kStandardMaxOmegaRadps, -1.0f, 1.0f);
 
-  // Only a fresh 0x112 selects whether C can perform field -> body conversion.
+  // 优先使用 C 板大 Yaw 编码器直接把云台系平移转到底盘系（无双陀螺漂移）；
+  // 编码器离线/故障时回退到双 IMU 场地系或车头系，不丢弃操作手的平移输入。
   ChassisYawFeedback yaw_feedback;
   bool feedback_online = ChassisLinkGetYawFeedback(&yaw_feedback);
-  // Snapshot the translation reference, NOT the legacy calibration-ready yaw.
+  bool encoder_available =
+      feedback_online && yaw_feedback.motor_feedback_online &&
+      !yaw_feedback.fault_latched &&
+      (yaw_feedback.error_code == 0U || yaw_feedback.error_code == 1U);
+  // Snapshot the translation reference for dual-IMU fallback, NOT the legacy calibration-ready yaw.
   uint32_t imu_primask = __get_PRIMASK();
   __disable_irq();
   bool gimbal_heading_available = g_standard.is_gimbal_initialized &&
@@ -1698,16 +1703,18 @@ void ChassisTaskLoop(void) {
   bool heading_available = feedback_online && yaw_feedback.chassis_imu_ready &&
       gimbal_heading_available;
   // 遥控器左右在输入处反转后，平移向量统一逆时针旋转 90 度：
-  // R(+pi/2) * (vx, vy) = (-vy, vx)，IMU 换系与启动回退均使用此结果。
-  GimbalTranslation translation = GimbalTranslationFromImu(
-      -vy_gimbal, vx_gimbal,
+  // R(+pi/2) * (vx, vy) = (-vy, vx)，编码器系、IMU 换系与回退均使用此结果。
+  GimbalTranslation translation = GimbalTranslationSelect(
+      -vy_gimbal, vx_gimbal, encoder_available,
       kStandardGimbalYawWorldRotationSign * gimbal_yaw_angle +
           kStandardGimbalYawWorldOffsetRad,
       heading_available);
 
   bool safe = StandardIsSafeMode();
   ChassisLinkSendCommand(translation.vx, translation.vy, wz, !safe,
-                         StandardAutoSpinIsEnabled(), translation.field_relative);
+                         StandardAutoSpinIsEnabled(),
+                         translation.field_relative,
+                         translation.gimbal_relative);
 
   float yaw_rate = StandardManualYawRate();
   g_standard.gimbal.yaw_command_rate = safe ? 0.0f : yaw_rate;

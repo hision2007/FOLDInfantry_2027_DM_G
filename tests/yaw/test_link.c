@@ -26,19 +26,27 @@ static void Inject(uint32_t id,uint8_t *data,uint32_t dlc){
 static void Loopback(void){Inject(sent_id,sent,8);}
 static void TestCommand(void){
   ChassisCommand c;
-  ChassisLinkSendCommand(0.5f,-0.25f,0.1f,true,true,true);
+  ChassisLinkSendCommand(0.5f,-0.25f,0.1f,true,true,true,false);
   assert(sent[1]==0x37);Loopback();assert(ChassisLinkGetCommand(&c));
-  assert(c.enable && c.auto_spin && c.field_relative && fabsf(c.vx-0.5f)<1e-5f);
-  ChassisLinkSendCommand(1,1,0,true,false,false);Loopback();
-  assert(ChassisLinkGetCommand(&c) && !c.field_relative);
+  assert(c.enable && c.auto_spin && c.field_relative && !c.gimbal_relative && fabsf(c.vx-0.5f)<1e-5f);
+  ChassisLinkSendCommand(1,1,0,true,false,false,false);Loopback();
+  assert(ChassisLinkGetCommand(&c) && !c.field_relative && !c.gimbal_relative);
+  ChassisLinkSendCommand(-0.5f,0.25f,0.0f,true,false,false,true);
+  assert(sent[1]==0x39);Loopback();
+  assert(ChassisLinkGetCommand(&c) && !c.field_relative && c.gimbal_relative && fabsf(c.vx+0.5f)<1e-5f);
+  // Defensive mutual exclusion on send: gimbal_relative clears field_relative.
+  ChassisLinkSendCommand(0.25f,0.5f,0.0f,true,false,true,true);
+  assert(sent[1]==0x39);Loopback();
+  assert(ChassisLinkGetCommand(&c) && !c.field_relative && c.gimbal_relative);
   uint32_t count=c.rx_frame_count;
   Loopback();Inject(sent_id,sent,7);
-  sent[0]++;sent[1]=0x39;Loopback();sent[1]=0x11;Loopback();
+  sent[0]++;sent[1]=0x3D;Loopback(); // reject both field_relative & gimbal_relative set
+  sent[0]++;sent[1]=0x11;Loopback();
   assert(ChassisLinkGetCommand(&c) && c.rx_frame_count==count);
   now+=101;assert(!ChassisLinkGetCommand(&c));
-  sent[0]-=128;sent[1]=0x31;Loopback();assert(ChassisLinkGetCommand(&c));
-  assert(c.enable);now+=101;ChassisLinkUpdate();
-  assert(!ChassisLinkGetCommand(&c) && !c.enable && c.vx==0);
+  sent[0]-=128;sent[1]=0x39;Loopback();assert(ChassisLinkGetCommand(&c));
+  assert(c.enable && c.gimbal_relative);now+=101;ChassisLinkUpdate();
+  assert(!ChassisLinkGetCommand(&c) && !c.enable && !c.field_relative && !c.gimbal_relative && c.vx==0);
 }
 static void TestYaw(void){
   ChassisYawCommand y;

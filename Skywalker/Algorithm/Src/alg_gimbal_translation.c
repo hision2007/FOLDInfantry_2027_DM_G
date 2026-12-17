@@ -26,6 +26,7 @@ GimbalTranslation GimbalTranslationFromImu(float vx, float vy,
       .vx = NormalizedInput(vx),
       .vy = NormalizedInput(vy),
       .field_relative = heading_available && isfinite(gimbal_heading),
+      .gimbal_relative = false,
   };
   if (command.field_relative) {
     float cosine = cosf(gimbal_heading);
@@ -35,6 +36,28 @@ GimbalTranslation GimbalTranslationFromImu(float vx, float vy,
     command.vx = cosine * forward - sine * left;
     command.vy = sine * forward + cosine * left;
   }
+  float magnitude = sqrtf(command.vx * command.vx + command.vy * command.vy);
+  if (magnitude > 1.0f) {
+    command.vx /= magnitude;
+    command.vy /= magnitude;
+  }
+  return command;
+}
+
+GimbalTranslation GimbalTranslationSelect(float vx, float vy,
+                                          bool encoder_available,
+                                          float gimbal_heading,
+                                          bool imu_heading_available) {
+  if (!encoder_available) {
+    return GimbalTranslationFromImu(vx, vy, gimbal_heading,
+                                    imu_heading_available);
+  }
+  GimbalTranslation command = {
+      .vx = NormalizedInput(vx),
+      .vy = NormalizedInput(vy),
+      .field_relative = false,
+      .gimbal_relative = true,
+  };
   float magnitude = sqrtf(command.vx * command.vx + command.vy * command.vy);
   if (magnitude > 1.0f) {
     command.vx /= magnitude;

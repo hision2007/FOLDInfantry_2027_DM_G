@@ -1,4 +1,5 @@
 // Extracted production task + actual DM packer. Only clock/link/peripherals mocked.
+#include "alg_yaw_encoder.h"
 #include "alg_yaw_velocity.h"
 #include "alg_gimbal_translation.h"
 #include "dev_dm_motor.h"
@@ -9,20 +10,25 @@
 #include <string.h>
 #include <math.h>
 typedef struct {struct {float given_omega,given_current;struct {float error_sum;}speed_loop;}state;} TestWheel;
-static struct {DmMotor yaw;TestWheel wheel[4];uint32_t yaw_last_rx_tick,yaw_reenable_tick;
+static struct {DmMotor yaw;YawEncoder yaw_encoder;TestWheel wheel[4];uint32_t yaw_last_rx_tick,yaw_reenable_tick;
   bool yaw_fault_latched,imu_ready;float yaw_rate,yaw_angle,control_dt;}g_chassis_app;
-typedef struct {bool enable,auto_spin,field_relative;float vx,vy,wz;} ChassisCommand;
+typedef struct {bool enable,auto_spin,field_relative,gimbal_relative;float vx,vy,wz;} ChassisCommand;
 typedef struct {float yaw_rate;} ChassisYawCommand; // no permission field
-static uint32_t tick;
+static uint32_t tick,masked;
 static bool c_online,y_online,c_enable;
 static float requested_rate=0.5f,tx;
 static int enable_frames,imu_init_calls,hfdcan1,hfdcan3;
 static bool last_was_zero;
 enum {kChassisMotorCount=4,kChassisCanDataLength=8,kChassisWheelCommandId=512,
   kChassisDmFeedbackTimeoutMs=100,kChassisDmEnableRetryPeriodMs=100,
-  kChassisYawSetVelocityMode=0,kChassisControlPeriodMs=2};
-static const float kChassisYawDirectionSign=-1,kChassisYawMaxRadps=5,kChassisYawMaxAccelRadps2=40;
+  kChassisYawSetVelocityMode=0,kChassisControlPeriodMs=2,kChassisYawEncoderMaxGapMs=300U};
+static const float kChassisYawDirectionSign=-1,kChassisYawMaxRadps=5,kChassisYawMaxAccelRadps2=40,
+  kChassisYawEncoderZeroAngleRad=0.0f,kChassisYawEncoderDirectionSign=-1.0f,
+  kChassisYawEncoderReductionRatio=1.0f;
 #define osKernelGetTickCount() tick
+#define __get_PRIMASK() masked
+#define __disable_irq() (masked=1U)
+#define __enable_irq() (masked=0U)
 #define ChassisImuUpdate() ((void)0)
 static void FdcanTransmit(int *bus,uint8_t *b,uint32_t len,uint32_t id){
   if(bus!=&hfdcan1)return;
@@ -42,7 +48,13 @@ static float wheel_targets[4];
 #define ChassisPackWheelCurrents(data) ((void)(data))
 static bool ChassisLinkGetCommand(ChassisCommand *c){*c=(ChassisCommand){.enable=c_enable};return c_online;}
 static bool ChassisLinkGetYawCommand(ChassisYawCommand *y){y->yaw_rate=requested_rate;return y_online;}
-static void ChassisInitMotors(void){DmMotorInit(&g_chassis_app.yaw,kDmMotorTypeJ4310,kDmMotorModeVelocity,3,0x13);}
+static void ChassisInitMotors(void){
+  DmMotorInit(&g_chassis_app.yaw,kDmMotorTypeJ4310,kDmMotorModeVelocity,3,0x13);
+  YawEncoderConfig cfg={.position_max=g_chassis_app.yaw.limits.position_max,
+    .zero_angle=kChassisYawEncoderZeroAngleRad,.direction=kChassisYawEncoderDirectionSign,
+    .reduction_ratio=kChassisYawEncoderReductionRatio,.max_gap_ms=kChassisYawEncoderMaxGapMs};
+  YawEncoderInit(&g_chassis_app.yaw_encoder,&cfg);
+}
 #define FdcanInit(bus,callback) ((void)(bus))
 #define ChassisLinkInit() ((void)0)
 #define ChassisYawSetVelocityMode() ((void)0)
@@ -82,6 +94,52 @@ static void TestGImuThroughRealWheelControl(void) {
   printf("PASS: %u G-IMU-to-real-C-wheel direction cases, including simultaneous heading changes\n",cases);
 }
 
+static void TestYawEncoderThroughRealWheelControl(void) {
+  const double pi=3.14159265358979323846;
+  YawEncoderConfig cfg={.position_max=12.5f,.zero_angle=kChassisYawEncoderZeroAngleRad,
+    .direction=kChassisYawEncoderDirectionSign,.reduction_ratio=kChassisYawEncoderReductionRatio,
+    .max_gap_ms=kChassisYawEncoderMaxGapMs};
+  YawEncoderInit(&g_chassis_app.yaw_encoder,&cfg);
+  g_chassis_app.yaw_fault_latched=false;
+  // Even with C IMU offline / drifting wildly, gimbal_relative uses unwrapped encoder directly.
+  g_chassis_app.imu_ready=false;
+  g_chassis_app.yaw_angle=2.1f;
+  // Walk physical CCW turret relative angle across multiple 25-rad protocol boundaries (0 .. 80 rad).
+  unsigned cases=0;
+  for(int step=0;step<=800;step++) {
+    double rel_angle=0.1*(double)step;
+    double motor_angle=(double)kChassisYawEncoderDirectionSign*rel_angle;
+    double wrapped=remainder(motor_angle,25.0);
+    if(wrapped>12.5) wrapped-=25.0;
+    if(wrapped<-12.5) wrapped+=25.0;
+    tick+=2U;
+    assert(YawEncoderUpdate(&g_chassis_app.yaw_encoder,(float)wrapped,1U,tick));
+    if(step%25==0) {
+      ChassisCommand cmd={.vx=0.5f,.vy=-0.25f,.gimbal_relative=true};
+      ChassisControl(&cmd);
+      float actual_x=(-wheel_targets[0]-wheel_targets[1]+wheel_targets[2]+wheel_targets[3])*
+          kChassisWheelRadiusM/(4.0f*0.707f);
+      float actual_y=(wheel_targets[0]-wheel_targets[1]-wheel_targets[2]+wheel_targets[3])*
+          kChassisWheelRadiusM/(4.0f*0.707f);
+      double expected_rel=remainder(rel_angle,2.0*pi);
+      float exp_vx=kChassisMaxVxMps*(float)(cos(expected_rel)*0.5 - sin(expected_rel)*(-0.25));
+      float exp_vy=kChassisMaxVyMps*(float)(sin(expected_rel)*0.5 + cos(expected_rel)*(-0.25));
+      assert(fabsf(actual_x-exp_vx)<0.001f && fabsf(actual_y-exp_vy)<0.001f);
+      cases++;
+    }
+  }
+  // Timeout or fault latch safely falls back to chassis-body passthrough.
+  tick+=200U;
+  ChassisCommand cmd={.vx=0.4f,.vy=0.2f,.gimbal_relative=true};
+  ChassisControl(&cmd);
+  float fb_x=(-wheel_targets[0]-wheel_targets[1]+wheel_targets[2]+wheel_targets[3])*
+      kChassisWheelRadiusM/(4.0f*0.707f);
+  float fb_y=(wheel_targets[0]-wheel_targets[1]-wheel_targets[2]+wheel_targets[3])*
+      kChassisWheelRadiusM/(4.0f*0.707f);
+  assert(fabsf(fb_x-2.0f)<0.001f && fabsf(fb_y-1.0f)<0.001f);
+  printf("PASS: %u DM4310 encoder-based gimbal-relative wheel cases (across 25-rad wraps) and fallback\n",cases);
+}
+
 int main(void){
   assert(ChassisTaskInit()==2 && enable_frames==1 && imu_init_calls==1 && tx==0);
   ChassisTaskLoop();assert(enable_frames==1 && tx==0);
@@ -119,5 +177,6 @@ int main(void){
   drive.field_relative=true;ChassisControl(&drive);assert(wheel_targets[0]<0 && wheel_targets[1]>0);
   g_chassis_app.imu_ready=false;ChassisControl(&drive);assert(wheel_targets[0]==0 && wheel_targets[1]==0);
   TestGImuThroughRealWheelControl();
+  TestYawEncoderThroughRealWheelControl();
   puts("PASS: power-on enable, direct joint speed without IMU/Yaw permit, immediate zero, faults/timeouts, wheel frames");
 }

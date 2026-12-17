@@ -3,6 +3,7 @@
 #include "bmi088_runtime_stub.h"
 #include "dev_bmi088_yaw.h"
 #include "alg_gimbal_translation.h"
+#include "alg_yaw_encoder.h"
 #include "app_chassis_link.h"
 
 #include <assert.h>
@@ -29,7 +30,8 @@ static struct {
   struct { int w, a, s, d, q, e; } key;
 } g_dt7_object;
 static uint32_t tick, masked;
-static bool online = true, c_ready = true;
+static bool online = true, c_ready = true, motor_online = false, yaw_fault = false;
+static uint8_t yaw_error_code = 1U;
 static ChassisCommand sent;
 static float sent_yaw, g_yaw_pending_mouse_delta;
 enum {
@@ -52,14 +54,19 @@ static const float kStandardImuYawRateSign = 1.0f;
 #define StandardGimbalYawRateCommand() 1.25f
 #define StandardAutoSpinIsEnabled() false
 static bool Feedback(ChassisYawFeedback *feedback) {
-  *feedback = (ChassisYawFeedback){.chassis_imu_ready = c_ready};
+  *feedback = (ChassisYawFeedback){
+      .chassis_imu_ready = c_ready,
+      .motor_feedback_online = motor_online,
+      .fault_latched = yaw_fault,
+      .error_code = yaw_error_code};
   return online;
 }
 #define ChassisLinkGetYawFeedback Feedback
 void ChassisLinkSendCommand(float x, float y, float wz, bool enable,
-                            bool spin, bool field) {
+                            bool spin, bool field, bool gimbal) {
   sent = (ChassisCommand){.vx = x, .vy = y, .wz = wz, .enable = enable,
-                          .auto_spin = spin, .field_relative = field};
+                          .auto_spin = spin, .field_relative = field,
+                          .gimbal_relative = gimbal};
 }
 void ChassisLinkSendYawCommand(float rate) { sent_yaw = rate; }
 #include "gimbal_imu_update.h"
@@ -68,7 +75,9 @@ void ChassisLinkSendYawCommand(float rate) { sent_yaw = rate; }
 typedef struct { struct { float given_omega, given_current; } state; } TestWheel;
 static struct {
   bool imu_ready;
+  bool yaw_fault_latched;
   float yaw_angle;
+  YawEncoder yaw_encoder;
   TestWheel wheel[4];
 } g_chassis_app;
 // Run the real C gyro integrator on a separate sensor/state, then feed its
@@ -89,7 +98,7 @@ static struct {
 static float wheel_targets[4];
 static int hfdcan3;
 enum { kChassisMotorCount = 4, kChassisCanDataLength = 8,
-       kChassisWheelCommandId = 0x200 };
+       kChassisWheelCommandId = 0x200, kChassisDmFeedbackTimeoutMs = 100 };
 static const float kChassisMaxVxMps = 5, kChassisMaxVyMps = 5;
 static const float kChassisMaxOmegaRadps = 10, kChassisAutoSpinOmegaRadps = 4;
 static const float kChassisRadiusM = 0.15f, kChassisWheelRadiusM = 0.01f;
@@ -311,9 +320,70 @@ static void TestRigidCorotationDiagnostics(void) {
   }
   printf("PASS: %u raw-G/raw-C-integrator-to-wheel diagnostic cases; C matches -> 1a world turn, C zero -> 2a, C reversed -> 3a (model hypotheses only)\n", count);
 }
+static void TestYawEncoderEndToEndPipeline(void) {
+  tick = 1000U;
+  masked = 0U;
+  memset(&g_standard, 0, sizeof(g_standard));
+  memset(&g_chassis_app, 0, sizeof(g_chassis_app));
+  memset(&g_dt7_object, 0, sizeof(g_dt7_object));
+  g_standard.is_gimbal_initialized = true;
+  // Simulate severe dual-IMU drift: G thinks heading is +1.4 rad, C thinks -0.9 rad.
+  g_standard.gimbal.translation_heading.available = true;
+  g_standard.gimbal.translation_heading.angle = 1.4f;
+  c_ready = true;
+  g_chassis_app.imu_ready = true;
+  g_chassis_app.yaw_angle = -0.9f;
+  online = true;
+  motor_online = true;
+  yaw_fault = false;
+  yaw_error_code = 1U;
+  YawEncoderConfig cfg = {
+      .position_max = 12.5f,
+      .zero_angle = 0.0f,
+      .direction = -1.0f,
+      .reduction_ratio = 1.0f,
+      .max_gap_ms = 300U,
+  };
+  YawEncoderInit(&g_chassis_app.yaw_encoder, &cfg);
+  // Operator pushes left stick forward (ch3 = -330 -> after R(+90) alignment: +Y in gimbal frame).
+  g_dt7_object.rocker.ch3 = -330;
+  // Turret rotated +90 deg CCW relative to chassis, then wrapped across multiple 25-rad turns.
+  const double step_rad = 0.1;
+  unsigned checks = 0;
+  for (int i = 0; i <= 600; ++i) {
+    double rel = step_rad * (double)i;
+    double raw = remainder(-rel, 25.0);
+    if (raw > 12.5) raw -= 25.0;
+    if (raw < -12.5) raw += 25.0;
+    tick += 2U;
+    assert(YawEncoderUpdate(&g_chassis_app.yaw_encoder, (float)raw, 1U, tick));
+    if (i % 15 == 0) {
+      Frame();
+      assert(sent.gimbal_relative && !sent.field_relative);
+      Near(sent.vx, 0.0f);
+      Near(sent.vy, 0.5f);
+      ChassisControl(&sent);
+      float vx = (-wheel_targets[0] - wheel_targets[1] + wheel_targets[2] +
+                  wheel_targets[3]) * kChassisWheelRadiusM / (4.0f * 0.707f);
+      float vy = (wheel_targets[0] - wheel_targets[1] - wheel_targets[2] +
+                  wheel_targets[3]) * kChassisWheelRadiusM / (4.0f * 0.707f);
+      // Expected chassis-body direction is R(rel) * (0, +2.5) = (-2.5*sin(rel), 2.5*cos(rel)).
+      Near(vx, -2.5f * (float)sin(rel));
+      Near(vy, 2.5f * (float)cos(rel));
+      checks++;
+    }
+  }
+  // When encoder drops offline, G falls back cleanly to dual-IMU.
+  motor_online = false;
+  Frame();
+  assert(!sent.gimbal_relative && sent.field_relative);
+  printf("PASS: %u end-to-end G->C DM4310 encoder pipeline cases (immune to IMU drift, 25-rad wrap continuous)\n", checks);
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && strcmp(argv[1], "dial") == 0) TestDialDirection();
   else if (argc > 1 && strcmp(argv[1], "axes") == 0) TestOperatorAxes();
   else if (argc > 1 && strcmp(argv[1], "rigid") == 0) TestRigidCorotationDiagnostics();
+  else if (argc > 1 && strcmp(argv[1], "encoder") == 0) TestYawEncoderEndToEndPipeline();
   else TestCurrentGHeadingBeforeCalibration();
 }

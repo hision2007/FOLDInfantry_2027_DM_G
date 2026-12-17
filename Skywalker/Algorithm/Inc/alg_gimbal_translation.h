@@ -21,6 +21,7 @@ typedef struct {
   float vx;
   float vy;
   bool field_relative;
+  bool gimbal_relative;
 } GimbalTranslation;
 
 // Operator +vx means the CURRENT G-board forward; +vy means its left.
@@ -30,5 +31,14 @@ typedef struct {
 GimbalTranslation GimbalTranslationFromImu(float vx, float vy,
                                            float gimbal_heading,
                                            bool heading_available);
+
+// Select coordinate mode for G -> C translation command:
+// - When C's DM4310 Yaw encoder feedback is available, send bounded gimbal-frame
+//   (vx, vy) with gimbal_relative=true and no G-IMU rotation.
+// - Otherwise fall back to GimbalTranslationFromImu (dual-IMU or body-relative).
+GimbalTranslation GimbalTranslationSelect(float vx, float vy,
+                                          bool encoder_available,
+                                          float gimbal_heading,
+                                          bool imu_heading_available);
 
 #endif

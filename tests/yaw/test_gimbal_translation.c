@@ -28,7 +28,7 @@ int main(void) {
   GimbalTranslationTrackImu(NULL, 0, 0.002f, true);
 
   GimbalTranslation command = GimbalTranslationFromImu(0.5f, 0, 0, true);
-  Near(command.vx, 0.5f);Near(command.vy, 0);assert(command.field_relative);
+  Near(command.vx, 0.5f);Near(command.vy, 0);assert(command.field_relative && !command.gimbal_relative);
   command = GimbalTranslationFromImu(0.5f, 0, kPi / 2, true);
   Near(command.vx, 0);Near(command.vy, 0.5f);
   command = GimbalTranslationFromImu(0.5f, 0, -kPi / 2, true);
@@ -76,5 +76,24 @@ int main(void) {
   Near(command.vx, 0);Near(command.vy, 0.5f);
   command = GimbalTranslationFromImu(2, -2, 0, false);
   Near(command.vx, sqrtf(0.5f));Near(command.vy, -sqrtf(0.5f));
-  printf("PASS: current G-IMU heading, %u old-path equivalence cases, bounded translation and nonblocking fallback\n", comparisons);
+  assert(!command.field_relative && !command.gimbal_relative);
+
+  // Encoder-primary selection sends gimbal-frame vector without G-IMU rotation.
+  command = GimbalTranslationSelect(0.5f, -0.25f, true, kPi / 2, true);
+  assert(command.gimbal_relative && !command.field_relative);
+  Near(command.vx, 0.5f);Near(command.vy, -0.25f);
+  command = GimbalTranslationSelect(0.5f, 0.0f, true, NAN, false);
+  assert(command.gimbal_relative && !command.field_relative);
+  Near(command.vx, 0.5f);Near(command.vy, 0.0f);
+  command = GimbalTranslationSelect(2.0f, -2.0f, true, 1.23f, true);
+  assert(command.gimbal_relative && !command.field_relative);
+  Near(command.vx, sqrtf(0.5f));Near(command.vy, -sqrtf(0.5f));
+  // Encoder unavailable falls back cleanly to dual-IMU or body-relative.
+  command = GimbalTranslationSelect(0.5f, 0.0f, false, kPi / 2, true);
+  assert(!command.gimbal_relative && command.field_relative);
+  Near(command.vx, 0.0f);Near(command.vy, 0.5f);
+  command = GimbalTranslationSelect(0.5f, -0.25f, false, kPi / 2, false);
+  assert(!command.gimbal_relative && !command.field_relative);
+  Near(command.vx, 0.5f);Near(command.vy, -0.25f);
+  printf("PASS: current G-IMU heading, encoder-primary selection, %u old-path equivalence cases, bounded translation and nonblocking fallback\n", comparisons);
 }

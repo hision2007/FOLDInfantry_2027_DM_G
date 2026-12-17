@@ -73,7 +73,7 @@ list(GET CHASSIS_IMU_CONFIG_LINES 1 CHASSIS_IMU_SIGN_DECLARATION)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/chassis_translation_config.h"
   "#pragma once\n${CHASSIS_IMU_AXIS_DECLARATION}\n${CHASSIS_IMU_SIGN_DECLARATION}\n")
 extract_functions(chassis_functions.h "${CHASSIS}/Skywalker/Application/Src/app_robot.c"
-  ChassisClamp ChassisYawKeepEnabled ChassisYawTransmit ChassisStop ChassisControl ChassisTaskInit ChassisTaskLoop)
+  ChassisClamp ChassisYawKeepEnabled ChassisYawTransmit ChassisStop ChassisGetYawEncoderRelativeAngle ChassisControl ChassisTaskInit ChassisTaskLoop)
 extract_functions(gimbal_functions.h "${ROOT}/Skywalker/Application/Src/app_robot.c"
   StandardClamp StandardPitchFeedbackAlive StandardPitchNearest2Pi StandardPitchProgressFromP2
   StandardGimbalPitchUpdate StandardPitchYawAllowed StandardManualYawRate)
@@ -92,8 +92,11 @@ endforeach()
 # Verify actual DM4310 ID/payload packing, not a fake enable-frame mock.
 target_sources(test_chassis_task PRIVATE
  "${CHASSIS}/Skywalker/Device/Src/dev_dm_motor.c"
+ "${CHASSIS}/Skywalker/Algorithm/Src/alg_yaw_encoder.c"
  "${ROOT}/Skywalker/Algorithm/Src/alg_gimbal_translation.c")
-target_include_directories(test_chassis_task PRIVATE "${CHASSIS}/Skywalker/Device/Inc")
+target_include_directories(test_chassis_task PRIVATE
+ "${CHASSIS}/Skywalker/Device/Inc"
+ "${CHASSIS}/Skywalker/Algorithm/Inc")
 add_test(NAME shared_gyro_calibration COMMAND ${CMAKE_COMMAND} -E compare_files
  "${ROOT}/Skywalker/Device/Src/dev_bmi088.c" "${CHASSIS}/Skywalker/Device/Src/dev_bmi088.c")
 
@@ -141,13 +144,14 @@ extract_functions(g_imu_direction_publication.h "${ROOT}/Skywalker/Application/S
   StandardClamp StandardRcNormalize StandardApplyDeadband StandardChassisYawRateCommand
   StandardPitchYawAllowed StandardManualYawRate ChassisTaskLoop)
 extract_functions(chassis_translation_control.h "${CHASSIS}/Skywalker/Application/Src/app_robot.c"
-  ChassisClamp ChassisControl)
+  ChassisClamp ChassisGetYawEncoderRelativeAngle ChassisControl)
 add_executable(test_g_imu_direction_pipeline test_g_imu_direction_pipeline.c
   bmi088_runtime_stub.c "${ROOT}/Skywalker/Device/Src/dev_bmi088_yaw.c"
-  "${ROOT}/Skywalker/Algorithm/Src/alg_gimbal_translation.c")
+  "${ROOT}/Skywalker/Algorithm/Src/alg_gimbal_translation.c"
+  "${CHASSIS}/Skywalker/Algorithm/Src/alg_yaw_encoder.c")
 target_include_directories(test_g_imu_direction_pipeline PRIVATE stubs "${CMAKE_CURRENT_BINARY_DIR}"
   "${ROOT}/Skywalker/Application/Inc" "${ROOT}/Skywalker/Algorithm/Inc"
-  "${ROOT}/Skywalker/Device/Inc")
+  "${CHASSIS}/Skywalker/Algorithm/Inc" "${ROOT}/Skywalker/Device/Inc")
 target_compile_options(test_g_imu_direction_pipeline PRIVATE -include
   "${CMAKE_CURRENT_SOURCE_DIR}/stubs/bmi088_runtime_stub.h")
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
@@ -158,3 +162,13 @@ add_test(NAME g_imu_direction_real_sample_pipeline COMMAND test_g_imu_direction_
 add_test(NAME chassis_dial_real_direction COMMAND test_g_imu_direction_pipeline dial)
 add_test(NAME operator_axes_real_mapping COMMAND test_g_imu_direction_pipeline axes)
 add_test(NAME rigid_corotation_diagnostics COMMAND test_g_imu_direction_pipeline rigid)
+add_test(NAME yaw_encoder_direction_real_pipeline COMMAND test_g_imu_direction_pipeline encoder)
+
+add_executable(test_yaw_encoder test_yaw_encoder.c
+  "${CHASSIS}/Skywalker/Algorithm/Src/alg_yaw_encoder.c")
+target_include_directories(test_yaw_encoder PRIVATE "${CHASSIS}/Skywalker/Algorithm/Inc")
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(test_yaw_encoder PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+  target_link_libraries(test_yaw_encoder PRIVATE m)
+endif()
+add_test(NAME yaw_encoder_multiturn COMMAND test_yaw_encoder)
