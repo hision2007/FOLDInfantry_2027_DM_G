@@ -15,15 +15,15 @@ static struct {DmMotor yaw;YawEncoder yaw_encoder;TestWheel wheel[4];uint32_t ya
 typedef struct {bool enable,auto_spin,field_relative,gimbal_relative;float vx,vy,wz;} ChassisCommand;
 typedef struct {float yaw_rate;} ChassisYawCommand; // no permission field
 static uint32_t tick,masked;
-static bool c_online,y_online,c_enable;
+static bool c_online,y_online,c_enable,c_auto_spin;
 static float requested_rate=0.5f,tx;
 static int enable_frames,imu_init_calls,hfdcan1,hfdcan3;
 static bool last_was_zero;
 enum {kChassisMotorCount=4,kChassisCanDataLength=8,kChassisWheelCommandId=512,
   kChassisDmFeedbackTimeoutMs=100,kChassisDmEnableRetryPeriodMs=100,
   kChassisYawSetVelocityMode=0,kChassisControlPeriodMs=2,kChassisYawEncoderMaxGapMs=300U};
-static const float kChassisYawDirectionSign=-1,kChassisYawMaxRadps=5,kChassisYawMaxAccelRadps2=40,
-  kChassisYawEncoderZeroAngleRad=0.0f,kChassisYawEncoderDirectionSign=-1.0f,
+static const float kChassisYawDirectionSign=-1,kChassisYawMaxRadps=9,kChassisYawMaxAccelRadps2=40,
+  kChassisYawEncoderZeroAngleRad=0.0f,kChassisYawEncoderDirectionSign=1.0f,
   kChassisYawEncoderReductionRatio=1.0f;
 #define osKernelGetTickCount() tick
 #define __get_PRIMASK() masked
@@ -39,14 +39,14 @@ static void FdcanTransmit(int *bus,uint8_t *b,uint32_t len,uint32_t id){
     memcpy(&tx,b,4);last_was_zero=tx==0;}
 }
 static const float kChassisMaxVxMps=5,kChassisMaxVyMps=5,kChassisMaxOmegaRadps=10,
-  kChassisAutoSpinOmegaRadps=4,kChassisRadiusM=0.15f,kChassisWheelRadiusM=0.01f,
+  kChassisAutoSpinOmegaRadps=6,kChassisRadiusM=0.15f,kChassisWheelRadiusM=0.01f,
   kChassisNoRefereeCurrentScale=0.5f;
 static float wheel_targets[4];
 #define ChassisClearIntegralAtStop(target) ((void)(target))
 #define ChassisRampWheelOmega(target) memcpy(wheel_targets,target,sizeof(wheel_targets))
 #define DjiMotorCurrentCalculate(motor) ((void)(motor))
 #define ChassisPackWheelCurrents(data) ((void)(data))
-static bool ChassisLinkGetCommand(ChassisCommand *c){*c=(ChassisCommand){.enable=c_enable};return c_online;}
+static bool ChassisLinkGetCommand(ChassisCommand *c){*c=(ChassisCommand){.enable=c_enable,.auto_spin=c_auto_spin};return c_online;}
 static bool ChassisLinkGetYawCommand(ChassisYawCommand *y){y->yaw_rate=requested_rate;return y_online;}
 static void ChassisInitMotors(void){
   DmMotorInit(&g_chassis_app.yaw,kDmMotorTypeJ4310,kDmMotorModeVelocity,3,0x13);
@@ -137,7 +137,85 @@ static void TestYawEncoderThroughRealWheelControl(void) {
   float fb_y=(wheel_targets[0]-wheel_targets[1]-wheel_targets[2]+wheel_targets[3])*
       kChassisWheelRadiusM/(4.0f*0.707f);
   assert(fabsf(fb_x-2.0f)<0.001f && fabsf(fb_y-1.0f)<0.001f);
-  printf("PASS: %u DM4310 encoder-based gimbal-relative wheel cases (across 25-rad wraps) and fallback\n",cases);
+
+  // 小陀螺联合：auto_spin 叠加底盘自转，同时关节角连续反向跨多个 25 rad
+  // 协议周期，平移分量仍按展开后的相对角旋转，不出现 7.6° 跳变。
+  YawEncoderInit(&g_chassis_app.yaw_encoder,&cfg);
+  g_chassis_app.imu_ready=true;
+  unsigned spin_cases=0;
+  for(int step=0;step<=1600;step++) {
+    double rel_angle=-0.05*(double)step; // 0 .. -80 rad continuous turret rotation
+    double motor_angle=(double)kChassisYawEncoderDirectionSign*rel_angle;
+    double wrapped=remainder(motor_angle,25.0);
+    if(wrapped>12.5) wrapped-=25.0;
+    if(wrapped<-12.5) wrapped+=25.0;
+    tick+=2U;
+    assert(YawEncoderUpdate(&g_chassis_app.yaw_encoder,(float)wrapped,1U,tick));
+    if(step%100==0) {
+      ChassisCommand spin={.vx=0.4f,.vy=-0.3f,.gimbal_relative=true,.auto_spin=true};
+      ChassisControl(&spin);
+      float sx=(-wheel_targets[0]-wheel_targets[1]+wheel_targets[2]+wheel_targets[3])*
+          kChassisWheelRadiusM/(4.0f*0.707f);
+      float sy=(wheel_targets[0]-wheel_targets[1]-wheel_targets[2]+wheel_targets[3])*
+          kChassisWheelRadiusM/(4.0f*0.707f);
+      double expected_rel=remainder(rel_angle,2.0*pi);
+      float exp_vx=kChassisMaxVxMps*(float)(cos(expected_rel)*0.4 - sin(expected_rel)*(-0.3));
+      float exp_vy=kChassisMaxVyMps*(float)(sin(expected_rel)*0.4 + cos(expected_rel)*(-0.3));
+      assert(fabsf(sx-exp_vx)<0.001f && fabsf(sy-exp_vy)<0.001f);
+      // Common rotation term is still present (auto_spin adds constant rad/s).
+      float rot=(wheel_targets[0]+wheel_targets[1]+wheel_targets[2]+wheel_targets[3])*
+          kChassisWheelRadiusM/(4.0f*kChassisRadiusM);
+      assert(fabsf(rot-kChassisAutoSpinOmegaRadps)<0.001f);
+      spin_cases++;
+    }
+  }
+  printf("PASS: %u DM4310 encoder-based gimbal-relative wheel cases (across 25-rad wraps), spin+wrap cases %u and fallback\n",cases,spin_cases);
+}
+
+static void TestAutoSpinYawCompensation(void) {
+  tick=30000U;c_online=true;c_enable=true;y_online=true;
+  g_chassis_app.imu_ready=true;
+  g_chassis_app.yaw_last_rx_tick=tick;
+  g_chassis_app.yaw.state.error_code=1U;
+  g_chassis_app.yaw_fault_latched=false;
+  g_chassis_app.yaw_reenable_tick=tick;
+
+  // Normal mode: operator zero still stops immediately even if chassis gyro is nonzero.
+  c_auto_spin=false;requested_rate=0.0f;g_chassis_app.yaw_rate=4.0f;
+  g_chassis_app.yaw.state.given_omega=0.0f;
+  ChassisTaskLoop();assert(tx==0.0f);
+
+  // Small-spin mode: zero operator rate cancels measured +6 rad/s chassis spin.
+  c_auto_spin=true;requested_rate=0.0f;g_chassis_app.yaw_rate=6.0f;
+  g_chassis_app.yaw.state.given_omega=0.0f;
+  for(int i=0;i<100;i++)ChassisTaskLoop();
+  assert(fabsf(tx-6.0f)<1e-4f);
+
+  // Yaw trim is a world-rate addition: rate=+1 -> joint = 1-6 = -5 -> motor +5.
+  requested_rate=1.0f;g_chassis_app.yaw.state.given_omega=0.0f;
+  for(int i=0;i<100;i++)ChassisTaskLoop();
+  assert(fabsf(tx-5.0f)<1e-4f);
+
+  // Opposite chassis spin sign: measured -6 -> motor -6.
+  requested_rate=0.0f;g_chassis_app.yaw_rate=-6.0f;
+  g_chassis_app.yaw.state.given_omega=0.0f;
+  for(int i=0;i<100;i++)ChassisTaskLoop();
+  assert(fabsf(tx+6.0f)<1e-4f);
+
+  // Joint command clamps to 9 rad/s: rate=-3, chassis=+6 -> world-base=-9 -> +9.
+  requested_rate=-3.0f;g_chassis_app.yaw_rate=6.0f;
+  g_chassis_app.yaw.state.given_omega=0.0f;
+  for(int i=0;i<300;i++)ChassisTaskLoop();
+  assert(fabsf(tx-9.0f)<1e-4f);
+
+  // Motor fault in spin mode falls back to immediate zero.
+  c_auto_spin=true;requested_rate=0.0f;g_chassis_app.yaw_rate=6.0f;
+  g_chassis_app.yaw_fault_latched=true;
+  g_chassis_app.yaw.state.given_omega=3.0f;
+  ChassisTaskLoop();assert(tx==0.0f);
+  g_chassis_app.yaw_fault_latched=false;
+  c_auto_spin=false;requested_rate=0.0f;g_chassis_app.yaw_rate=0.0f;
+  puts("PASS: small-spin gimbal world-heading compensation, trim addition, clamp and fault fallback");
 }
 
 int main(void){
@@ -178,5 +256,6 @@ int main(void){
   g_chassis_app.imu_ready=false;ChassisControl(&drive);assert(wheel_targets[0]==0 && wheel_targets[1]==0);
   TestGImuThroughRealWheelControl();
   TestYawEncoderThroughRealWheelControl();
+  TestAutoSpinYawCompensation();
   puts("PASS: power-on enable, direct joint speed without IMU/Yaw permit, immediate zero, faults/timeouts, wheel frames");
 }
