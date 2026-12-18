@@ -34,11 +34,25 @@ static bool online = true, c_ready = true, motor_online = false, yaw_fault = fal
 static uint8_t yaw_error_code = 1U;
 static ChassisCommand sent;
 static float sent_yaw, g_yaw_pending_mouse_delta;
+static bool sent_world_hold;
 enum {
   kStandardChassisLinkDivider = 5, kStandardChassisPeriodMs = 2,
-  kStandardPitchModeUnfolded = 5, kStandardImuGyroZAxis = 2,
+  kStandardPitchModeFoldingAlign = 1, kStandardPitchModeFolding = 2,
+  kStandardPitchModeFolded = 3, kStandardPitchModeUnfolded = 5, kStandardImuGyroZAxis = 2,
 };
 static int g_standard_pitch_mode = kStandardPitchModeUnfolded;
+static bool g_standard_fold_align_active, g_standard_fold_align_initialized,
+    g_standard_fold_align_detected;
+static uint32_t g_standard_fold_align_start_tick, g_standard_fold_align_duration_ms;
+static float g_standard_fold_align_start_rel, g_standard_fold_align_delta_rel,
+    g_standard_fold_align_commanded_delta, g_standard_fold_align_rel_per_wz_sign = 1.0f;
+static uint32_t g_standard_fold_align_last_command_tick;
+static const float kStandardFoldReferenceYawRad = 2.589119f;
+static const float kStandardFoldAlignKp = 8.0f;
+static const float kStandardFoldChassisMaxOmegaRadps = 7.0f;
+static const float kStandardFoldChassisMaxAlphaRadps2 = 28.0f;
+static const float kStandardFoldAlignDoneToleranceRad = 0.02f;
+static const uint32_t kStandardFoldAlignSettleTimeoutMs = 2000U;
 static const float kStandardMaxOmegaRadps = 10.0f;
 static const float kStandardChassisYawWheelDeadband = 0.05f;
 #include "gimbal_translation_config.h" // actual production installation sign
@@ -68,7 +82,9 @@ void ChassisLinkSendCommand(float x, float y, float wz, bool enable,
                           .auto_spin = spin, .field_relative = field,
                           .gimbal_relative = gimbal};
 }
-void ChassisLinkSendYawCommand(float rate) { sent_yaw = rate; }
+void ChassisLinkSendYawCommand(float rate, bool world_hold) {
+  sent_yaw = rate; sent_world_hold = world_hold;
+}
 #include "gimbal_imu_update.h"
 #include "g_imu_direction_publication.h"
 
@@ -83,6 +99,7 @@ static struct {
 // Run the real C gyro integrator on a separate sensor/state, then feed its
 // measured angle to the existing real wheel-control fixture below.
 static Bmi088Object c_imu_sensor;
+static Bmi088YawObject g_chassis_imu_yaw;
 static struct {
   uint32_t imu_last_tick;
   float control_dt, yaw_angle, yaw_rate;
@@ -122,6 +139,7 @@ static void Near(float actual, float expected) {
 static void Frame(void) {
   for (int i = 0; i < kStandardChassisLinkDivider; ++i) ChassisTaskLoop();
   Near(sent_yaw, 1.25f); // translation and dial must not change manual Yaw
+  assert(!sent_world_hold);
   assert(sent.enable);
 }
 static void CheckWorldVelocity(float chassis_heading, float world_x,
@@ -282,9 +300,20 @@ static void TestRigidCorotationDiagnostics(void) {
     Bmi088TestReset(&c_imu_sensor);
     g_bmi088.gyro_sensitivity = c_imu_sensor.gyro_sensitivity = kPi / 1800.0f;
     Bmi088YawInit(&g_imu_yaw, 0, kStandardImuGyroZAxis, kStandardImuYawRateSign);
+    memset(&g_chassis_imu_yaw, 0, sizeof(g_chassis_imu_yaw));
+    Bmi088YawInit(&g_chassis_imu_yaw, tick, kChassisImuGyroZAxis,
+                  kChassisImuYawRateSign);
     g_standard.is_gimbal_initialized = true;
     g_dt7_object.rocker.ch3 = -330;
     online = c_ready = true;
+    // Both boards must first pass their stationary zero-bias window.
+    for (unsigned sample = 0; sample < 400; ++sample) {
+      tick += 2U;
+      memset(g_imu_test.gyro, 0, sizeof(g_imu_test.gyro));
+      StandardGimbalImuUpdate();
+      ChassisImuUpdate();
+    }
+    assert(g_imu_yaw.ready && c_imu_state.imu_ready);
     for (unsigned sample = 0; sample < 500; ++sample) {
       tick += 2U;
       memset(g_imu_test.gyro, 0, sizeof(g_imu_test.gyro));

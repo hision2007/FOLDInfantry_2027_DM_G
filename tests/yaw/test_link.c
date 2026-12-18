@@ -27,39 +27,41 @@ static void Loopback(void){Inject(sent_id,sent,8);}
 static void TestCommand(void){
   ChassisCommand c;
   ChassisLinkSendCommand(0.5f,-0.25f,0.1f,true,true,true,false);
-  assert(sent[1]==0x37);Loopback();assert(ChassisLinkGetCommand(&c));
+  assert(sent[1]==0x47);Loopback();assert(ChassisLinkGetCommand(&c));
   assert(c.enable && c.auto_spin && c.field_relative && !c.gimbal_relative && fabsf(c.vx-0.5f)<1e-5f);
   ChassisLinkSendCommand(1,1,0,true,false,false,false);Loopback();
   assert(ChassisLinkGetCommand(&c) && !c.field_relative && !c.gimbal_relative);
   ChassisLinkSendCommand(-0.5f,0.25f,0.0f,true,false,false,true);
-  assert(sent[1]==0x39);Loopback();
+  assert(sent[1]==0x49);Loopback();
   assert(ChassisLinkGetCommand(&c) && !c.field_relative && c.gimbal_relative && fabsf(c.vx+0.5f)<1e-5f);
   // Defensive mutual exclusion on send: gimbal_relative clears field_relative.
   ChassisLinkSendCommand(0.25f,0.5f,0.0f,true,false,true,true);
-  assert(sent[1]==0x39);Loopback();
+  assert(sent[1]==0x49);Loopback();
   assert(ChassisLinkGetCommand(&c) && !c.field_relative && c.gimbal_relative);
   uint32_t count=c.rx_frame_count;
   Loopback();Inject(sent_id,sent,7);
-  sent[0]++;sent[1]=0x3D;Loopback(); // reject both field_relative & gimbal_relative set
+  sent[0]++;sent[1]=0x4D;Loopback(); // reject both field_relative & gimbal_relative set
   sent[0]++;sent[1]=0x11;Loopback();
   assert(ChassisLinkGetCommand(&c) && c.rx_frame_count==count);
   now+=101;assert(!ChassisLinkGetCommand(&c));
-  sent[0]-=128;sent[1]=0x39;Loopback();assert(ChassisLinkGetCommand(&c));
+  sent[0]-=128;sent[1]=0x49;Loopback();assert(ChassisLinkGetCommand(&c));
   assert(c.enable && c.gimbal_relative);now+=101;ChassisLinkUpdate();
   assert(!ChassisLinkGetCommand(&c) && !c.enable && !c.field_relative && !c.gimbal_relative && c.vx==0);
 }
 static void TestYaw(void){
   ChassisYawCommand y;
-  ChassisLinkSendYawCommand(1.25f);assert(sent[1]==0x30);Loopback();
-  assert(ChassisLinkGetYawCommand(&y) && fabsf(y.yaw_rate-1.25f)<1e-5f);
+  ChassisLinkSendYawCommand(1.25f,false);assert(sent[1]==0x40);Loopback();
+  assert(ChassisLinkGetYawCommand(&y) && fabsf(y.yaw_rate-1.25f)<1e-5f && !y.world_hold);
+  ChassisLinkSendYawCommand(-0.5f,true);assert(sent[1]==0x41);Loopback();
+  assert(ChassisLinkGetYawCommand(&y) && fabsf(y.yaw_rate+0.5f)<1e-5f && y.world_hold);
   uint32_t count=y.rx_frame_count;
   sent[0]++;sent[7]=1;Loopback();
   assert(ChassisLinkGetYawCommand(&y) && y.rx_frame_count==count);
-  sent[7]=0;sent[1]=0x20;Loopback(); // reject old world-rate semantics
-  sent[1]=0x31;Loopback(); // no private Yaw-enable bit in v3
+  sent[7]=0;sent[1]=0x30;Loopback(); // reject old v3 flags
+  sent[1]=0x42;Loopback(); // reject reserved bit1 in v4
   assert(ChassisLinkGetYawCommand(&y) && y.rx_frame_count==count);
   now+=101;assert(!ChassisLinkGetYawCommand(&y));
-  sent[0]-=130;sent[1]=0x30;Loopback();assert(ChassisLinkGetYawCommand(&y));
+  sent[0]-=130;sent[1]=0x40;Loopback();assert(ChassisLinkGetYawCommand(&y) && !y.world_hold);
   now+=101;sent[0]=255;Loopback();sent[0]=0;Loopback();
   assert(ChassisLinkGetYawCommand(&y) && y.last_seq==0);
   count=y.rx_frame_count;sent[0]=128;Loopback();
@@ -69,7 +71,7 @@ static void TestYaw(void){
 static void TestFeedback(void){
   ChassisYawFeedback in={.angle=0.5f,.omega=-0.75f,.error_code=1,
       .motor_feedback_online=true,.chassis_imu_ready=true,.fault_latched=true},out;
-  ChassisLinkSendYawFeedback(&in,true);assert(sent[1]==0x3f);Loopback();
+  ChassisLinkSendYawFeedback(&in,true);assert(sent[1]==0x4f);Loopback();
   assert(ChassisLinkGetYawFeedback(&out) && out.fault_latched && out.chassis_imu_ready);
   assert(out.motor_feedback_online && out.command_online && out.angle==0.5f && out.omega==-0.75f);
   now+=101;assert(!ChassisLinkGetYawFeedback(&out));
@@ -84,5 +86,5 @@ int main(void){
   ChassisLinkInit();TestCommand();TestYaw();TestFeedback();
   ChassisLinkStats stats;ChassisLinkGetStats(&stats);
   assert(stats.rx_dlc_error==1 && stats.rx_version_error>=3 && stats.rx_seq_duplicate>=1);
-  printf("PASS: real board %c v3 codec, direct joint speed without permission, timeouts and telemetry\n",LINK_BUS?'C':'G');
+  printf("PASS: real board %c v4 codec, world-hold flag, timeouts and telemetry\n",LINK_BUS?'C':'G');
 }

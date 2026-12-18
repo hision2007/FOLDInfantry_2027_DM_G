@@ -70,6 +70,24 @@ enum {
   kStandardPitchOnFdcan1 = 0,
 };
 
+// 试验：Pitch P1/P2 与发射三电机共用一路 FDCAN。
+//   1 = 共用 FDCAN2（原 Pitch 口）：Pitch 两个电机线不动，发射三电机接到 FDCAN2；
+//   0 = 恢复分离：Pitch FDCAN2 / 发射 FDCAN3。
+// 共用时摩擦轮 ID 改为 3/4（反馈 0x203/0x204），把 0x201/0x202 留给
+// Pitch 达妙使能帧，避免同 ID 冲突；M2006 拨弹盘 ID5（反馈 0x205）不变。
+#ifndef kStandardPitchShootSharedCan
+#define kStandardPitchShootSharedCan 1U
+#endif
+#if kStandardPitchShootSharedCan
+#define kStandardSharedMotorCanHandle (&hfdcan2)
+#define kStandardSharedMotorCanIndex 1U
+#define kStandardPitchCanHandle kStandardSharedMotorCanHandle
+#define kStandardShootCanHandle kStandardSharedMotorCanHandle
+#else
+#define kStandardPitchCanHandle StandardPitchCan()
+#define kStandardShootCanHandle (&hfdcan3)
+#endif
+
 static const float kStandardChassisRadiusM = 0.15f;
 static const float kStandardWheelRadiusM = 0.01f;
 static const float kStandardMaxVxMps = 5.0f;
@@ -208,11 +226,26 @@ static const float kStandardPitchP1Kp = 50.0f;
 static const float kStandardPitchP1Kd = 2.0f;
 static const float kStandardPitchP2Kp = 25.0f;
 static const float kStandardPitchP2Kd = 1.0f;
-static const float kStandardPitchModeRateRadps = 0.3f;
+static const float kStandardPitchModeMaxRateRadps = 1.2f;
+static const float kStandardPitchModeAccelRadps2 = 2.5f;
 static const float kStandardPitchModeToleranceRad = 0.05f;
 static const uint32_t kStandardPitchModeTimeoutMs = 15000U;
 static const float kStandardPitchStickDeadband = 0.05f;
 static const float kStandardPitchStickRateMaxRadps = 1.5f;
+
+// 折叠时底盘自动对准云台的参考位姿（β_fold，rad）。上电前人工把底盘/云台
+// 摆到折叠参考位姿，C 板首帧有效反馈自动回零使该位姿相对角等于此值。
+// 2026-12-18 实车平移航向微调：原 2.641479 rad 前推偏右约 3°，两板同步减小
+// 3° (0.0523599 rad) 修正；物理折叠目标由每次上电的人工参考位姿锚定不变。
+static const float kStandardFoldReferenceYawRad = 2.589119f;
+// 底盘对准轨迹使用按剩余角度自适应时长的五次平滑曲线（零初末速度/加速度），
+// 不再等待 pitch 的折叠时长：按最大角速度/角加速度限制计算最短平滑时长，
+// 使底盘在 pitch 折叠完成前到位；符号首次折叠时用相对角反馈自检并记住。
+static const float kStandardFoldAlignKp = 8.0f;
+static const float kStandardFoldChassisMaxOmegaRadps = 7.0f;
+static const float kStandardFoldChassisMaxAlphaRadps2 = 28.0f;
+static const float kStandardFoldAlignDoneToleranceRad = 0.02f;
+static const uint32_t kStandardFoldAlignSettleTimeoutMs = 2000U;
 
 // 绝对目标/限幅，GDB 可调。
 float g_standard_pitch_p1_folded = 1.65f;
@@ -237,10 +270,24 @@ static StandardPitchMode g_standard_pitch_mode;
 static bool g_standard_pitch_switch_armed;
 static bool g_standard_pitch_transition_fault;
 static float g_standard_pitch_transition_progress;
+static float g_standard_pitch_transition_velocity;
+static float g_standard_pitch_transition_start_p1;
+static float g_standard_pitch_transition_start_p2;
 static uint32_t g_standard_pitch_step_start_tick;
 static bool g_standard_pitch_hold_prev;
 static float g_standard_pitch_p1_cmd;
 static float g_standard_pitch_p2_cmd;
+static uint32_t g_standard_pitch_start_tick;
+static bool g_standard_fold_align_active;
+static bool g_standard_fold_align_initialized;
+static bool g_standard_fold_align_detected;
+static uint32_t g_standard_fold_align_start_tick;
+static uint32_t g_standard_fold_align_duration_ms;
+static float g_standard_fold_align_start_rel;
+static float g_standard_fold_align_delta_rel;
+static float g_standard_fold_align_commanded_delta;
+static uint32_t g_standard_fold_align_last_command_tick;
+static float g_standard_fold_align_rel_per_wz_sign = 1.0f;
 static uint32_t g_standard_pitch_start_tick;
 static uint32_t g_standard_pitch_last_enable_tick;
 static uint32_t g_standard_pitch_p1_last_rx_tick;
@@ -640,10 +687,15 @@ static void StandardPitchEnable(void) {
   uint8_t cmd[8];
   memset(cmd, 0xFF, 7);
   cmd[7] = 0xFC;
-  FdcanTransmit(&hfdcan2, cmd, 8U, (uint32_t)kStandardPitchP1Id);
-  FdcanTransmit(&hfdcan2, cmd, 8U, (uint32_t)kStandardPitchP2Id);
-  FdcanTransmit(&hfdcan2, cmd, 8U, 0x200U + (uint32_t)kStandardPitchP1Id);
-  FdcanTransmit(&hfdcan2, cmd, 8U, 0x200U + (uint32_t)kStandardPitchP2Id);
+  FdcanTransmit(kStandardPitchCanHandle, cmd, 8U,
+                (uint32_t)kStandardPitchP1Id);
+  FdcanTransmit(kStandardPitchCanHandle, cmd, 8U,
+                (uint32_t)kStandardPitchP2Id);
+  // 0x201/0x202 在共用总线上已由摩擦轮迁到 ID3/4 让出。
+  FdcanTransmit(kStandardPitchCanHandle, cmd, 8U,
+                0x200U + (uint32_t)kStandardPitchP1Id);
+  FdcanTransmit(kStandardPitchCanHandle, cmd, 8U,
+                0x200U + (uint32_t)kStandardPitchP2Id);
 }
 
 // 把目标角折算到离当前反馈最近的 2π 分支，避免 P1 为了追同一个物理位置再转一圈。
@@ -658,17 +710,223 @@ static float StandardPitchNearest2Pi(float target, float current) {
   return target;
 }
 
-// 用 P2 当前角估计同步进度 s：0=展开正前，1=折叠共线。
-static float StandardPitchProgressFromP2(void) {
-  float denom = g_standard_pitch_p2_collinear - g_standard_pitch_p2_forward;
-  if (fabsf(denom) < 1e-4f) {
+// 梯形速度曲线单步：*position 向 target 运动，先按 accel 加速到 max_rate，
+// 中段匀速，接近目标时按同一 accel 减速，终点速度为 0。
+// *velocity 为调用者持久保存的速度状态，单位与 position 一致（per second）。
+static float StandardPitchTrapezoidStep(float *position, float *velocity,
+                                        float target, float max_rate,
+                                        float accel, float dt) {
+  if (position == NULL || velocity == NULL) {
     return 0.0f;
   }
-  return StandardClamp(
-      (g_standard_pitch_p2.state.angle - g_standard_pitch_p2_forward) / denom,
-      0.0f, 1.0f);
+  if (!isfinite(*position) || !isfinite(*velocity) || !isfinite(target) ||
+      !isfinite(max_rate) || max_rate <= 0.0f ||
+      !isfinite(accel) || accel <= 0.0f ||
+      !isfinite(dt) || dt <= 0.0f) {
+    *velocity = 0.0f;
+    return *position;
+  }
+  float error = target - *position;
+  if (fabsf(error) <= 1e-6f) {
+    *position = target;
+    *velocity = 0.0f;
+    return *position;
+  }
+  float direction = error > 0.0f ? 1.0f : -1.0f;
+  float remaining = fabsf(error);
+  // 离散可刹停速度：保证走完这一步后，剩余距离仍够按同一 accel 减速到 0。
+  float braking_speed =
+      -accel * dt +
+      sqrtf(accel * accel * dt * dt + 2.0f * accel * remaining);
+  float target_speed = direction * fminf(max_rate, braking_speed);
+  float max_dv = accel * dt;
+  float dv = target_speed - *velocity;
+  if (dv > max_dv) {
+    dv = max_dv;
+  } else if (dv < -max_dv) {
+    dv = -max_dv;
+  }
+  float velocity_next = *velocity + dv;
+  if (direction * velocity_next > braking_speed) {
+    velocity_next = direction * braking_speed;
+  }
+  float position_next = *position + velocity_next * dt;
+  if ((target - position_next) * direction <= 0.0f) {
+    *position = target;
+    *velocity = 0.0f;
+    return *position;
+  }
+  *position = position_next;
+  *velocity = velocity_next;
+  return *position;
 }
 
+// 开始一次 0..1 过渡；起点取当前命令角，进度与速度清零。
+static void StandardPitchStartTransition(void) {
+  g_standard_pitch_transition_progress = 0.0f;
+  g_standard_pitch_transition_velocity = 0.0f;
+  g_standard_pitch_transition_start_p1 = g_standard_pitch_p1_cmd;
+  g_standard_pitch_transition_start_p2 = g_standard_pitch_p2_cmd;
+}
+
+// 当前过渡模式的目标端点；P1 取离过渡起点最近的 2π 分支。
+static void StandardPitchTransitionTargets(float *p1_target,
+                                           float *p2_target) {
+  if (g_standard_pitch_mode == kStandardPitchModeFolding) {
+    *p1_target = g_standard_pitch_p1_folded;
+    *p2_target = g_standard_pitch_p2_collinear;
+  } else {
+    *p1_target = g_standard_pitch_p1_unfolded;
+    *p2_target = g_standard_pitch_p2_forward;
+  }
+  *p1_target = StandardPitchNearest2Pi(
+      *p1_target, g_standard_pitch_transition_start_p1);
+}
+
+// 折叠开始时只置位请求；实际起点/角度在 Chassis 任务首拍拿到有效编码器
+// 相对角后初始化，并按剩余角度计算底盘对准时长。
+static void StandardFoldAlignStart(uint32_t now) {
+  g_standard_fold_align_active = true;
+  g_standard_fold_align_initialized = false;
+  g_standard_fold_align_detected = false;
+  g_standard_fold_align_start_tick = now;
+  g_standard_fold_align_duration_ms = 0U;
+  g_standard_fold_align_start_rel = 0.0f;
+  g_standard_fold_align_delta_rel = 0.0f;
+  g_standard_fold_align_commanded_delta = 0.0f;
+  g_standard_fold_align_last_command_tick = now;
+}
+
+// 折叠底盘对准命令（G Chassis 任务 10ms 调用）。返回 true 时调用方必须
+// 清零平移/小陀螺、仅发 *wz_normalized，并在 0x101 置 world_hold 让 C 保向。
+// 相对角 feedback 或 C 板 IMU 保向能力丢失、或离开折叠/已折叠过渡态会立即
+// 中止，不盲转。pitch 折叠完成后若底盘尚有小偏差，继续保向补齐一小段时间。
+static bool StandardFoldAlignChassisCommand(float current_rel,
+                                            bool encoder_available,
+                                            uint32_t now,
+                                            float *wz_normalized) {
+  if (wz_normalized == NULL) {
+    return false;
+  }
+  *wz_normalized = 0.0f;
+  if (!g_standard_fold_align_active) {
+    return false;
+  }
+  if (g_standard_pitch_mode != kStandardPitchModeFoldingAlign &&
+      g_standard_pitch_mode != kStandardPitchModeFolding &&
+      g_standard_pitch_mode != kStandardPitchModeFolded) {
+    g_standard_fold_align_active = false;
+    g_standard_fold_align_initialized = false;
+    return false;
+  }
+  if (!encoder_available || !isfinite(current_rel)) {
+    g_standard_fold_align_active = false;
+    g_standard_fold_align_initialized = false;
+    return false;
+  }
+  current_rel = StandardWrapPi(current_rel);
+  if (!g_standard_fold_align_initialized) {
+    g_standard_fold_align_start_rel = current_rel;
+    g_standard_fold_align_delta_rel =
+        StandardWrapPi(kStandardFoldReferenceYawRad - current_rel);
+    float magnitude = fabsf(g_standard_fold_align_delta_rel);
+    // 五次曲线峰值速度 1.875*Δ/T，峰值加速度 5.7735*Δ/T²。
+    float t_velocity =
+        1.875f * magnitude / kStandardFoldChassisMaxOmegaRadps;
+    float t_accel = sqrtf(5.77350269f * magnitude /
+                          kStandardFoldChassisMaxAlphaRadps2);
+    float duration_s = fmaxf(t_velocity, t_accel);
+    if (duration_s < 0.2f) {
+      duration_s = 0.2f;
+    }
+    uint32_t duration_ms = (uint32_t)(duration_s * 1000.0f + 0.999f);
+    if (duration_ms < 1U) {
+      duration_ms = 1U;
+    }
+    g_standard_fold_align_duration_ms = duration_ms;
+    g_standard_fold_align_detected = false;
+    g_standard_fold_align_commanded_delta = 0.0f;
+    g_standard_fold_align_last_command_tick = now;
+    g_standard_fold_align_initialized = true;
+  }
+  float command_dt_ms =
+      (float)(uint32_t)(now - g_standard_fold_align_last_command_tick);
+  g_standard_fold_align_last_command_tick = now;
+  if (command_dt_ms > 50.0f) {
+    command_dt_ms = 50.0f;
+  }
+  float command_dt = command_dt_ms * 0.001f;
+  float duration_s = (float)g_standard_fold_align_duration_ms * 0.001f;
+  uint32_t elapsed_ms = now - g_standard_fold_align_start_tick;
+  float t = (duration_s > 0.0f)
+                ? ((float)elapsed_ms * 0.001f / duration_s)
+                : 1.0f;
+  bool profile_done = t >= 1.0f;
+  if (t < 0.0f) {
+    t = 0.0f;
+  } else if (t > 1.0f) {
+    t = 1.0f;
+  }
+  // 五次平滑曲线 s(t)=6t^5-15t^4+10t^3：初末速度/加速度均为 0。
+  float t2 = t * t;
+  float t3 = t2 * t;
+  float s = t3 * (10.0f + t * (-15.0f + 6.0f * t));
+  float desired_rel =
+      g_standard_fold_align_start_rel + g_standard_fold_align_delta_rel * s;
+  float desired_rate = 0.0f;
+  if (!profile_done && duration_s > 0.0f) {
+    float one_minus_t = 1.0f - t;
+    float ds_dt = 30.0f * t2 * one_minus_t * one_minus_t / duration_s;
+    desired_rate = g_standard_fold_align_delta_rel * ds_dt;
+  }
+  float error = StandardWrapPi(desired_rel - current_rel);
+  bool aligned = fabsf(error) <= kStandardFoldAlignDoneToleranceRad;
+  bool folded = g_standard_pitch_mode == kStandardPitchModeFolded;
+  if (folded && profile_done && aligned) {
+    g_standard_fold_align_active = false;
+    g_standard_fold_align_initialized = false;
+    *wz_normalized = 0.0f;
+    return false;
+  }
+  if (folded && elapsed_ms > g_standard_fold_align_duration_ms +
+                                  kStandardFoldAlignSettleTimeoutMs) {
+    g_standard_fold_align_active = false;
+    g_standard_fold_align_initialized = false;
+    *wz_normalized = 0.0f;
+    return false;
+  }
+  if (profile_done && aligned) {
+    return true;  // 保持 world_hold 直到 pitch 也完成折叠
+  }
+  // 首次运动方向自检：累计“未乘符号的期望相对角变化”与实测相对角变化；
+  // 若两者反向，说明车轮 wz 与相对角的实际关系与当前符号相反，立即翻转并
+  // 记住。阈值覆盖小角度目标，避免默认符号错误时积分/误差项反向发散。
+  if (!g_standard_fold_align_detected) {
+    float actual_delta =
+        StandardWrapPi(current_rel - g_standard_fold_align_start_rel);
+    if (elapsed_ms >= 50U &&
+        fabsf(g_standard_fold_align_commanded_delta) >= 0.01f &&
+        fabsf(actual_delta) >= 0.005f) {
+      if (g_standard_fold_align_commanded_delta * actual_delta < 0.0f) {
+        g_standard_fold_align_rel_per_wz_sign =
+            -g_standard_fold_align_rel_per_wz_sign;
+      }
+      g_standard_fold_align_detected = true;
+    }
+  }
+  float rate_cmd = desired_rate + kStandardFoldAlignKp * error;
+  if (isfinite(rate_cmd)) {
+    g_standard_fold_align_commanded_delta += rate_cmd * command_dt;
+  }
+  float omega_cmd = g_standard_fold_align_rel_per_wz_sign * rate_cmd;
+  omega_cmd = StandardClamp(omega_cmd, -kStandardFoldChassisMaxOmegaRadps,
+                            kStandardFoldChassisMaxOmegaRadps);
+  *wz_normalized =
+      StandardClamp(omega_cmd / kStandardMaxOmegaRadps, -1.0f, 1.0f);
+  return true;
+}
+
+#if !kStandardPitchShootSharedCan
 // FDCAN2 接收：P1 主 ID 0x11，P2 主 ID 0x12。
 static void StandardDmPitchRxCallback(uint32_t std_id, uint8_t *rx_buffer) {
   if (rx_buffer == NULL ||
@@ -686,9 +944,30 @@ static void StandardDmPitchRxCallback(uint32_t std_id, uint8_t *rx_buffer) {
     g_standard_pitch_p2_last_rx_tick = now;
   }
 }
+#endif
+
+#if kStandardPitchShootSharedCan
+static bool g_standard_pitch_shoot_can_initialized;
+static void StandardPitchShootSharedRxCallback(uint32_t std_id,
+                                               uint8_t *rx_buffer);
+
+static void StandardPitchShootSharedCanInit(void) {
+  uint32_t lock = osKernelLock();
+  if (!g_standard_pitch_shoot_can_initialized) {
+    g_standard_pitch_shoot_can_initialized = true;
+    FdcanInit(kStandardSharedMotorCanHandle,
+              StandardPitchShootSharedRxCallback);
+  }
+  (void)osKernelRestoreLock(lock);
+}
+#endif
 
 static void StandardGimbalPitchInit(void) {
+#if kStandardPitchShootSharedCan
+  StandardPitchShootSharedCanInit();
+#else
   FdcanInit(&hfdcan2, StandardDmPitchRxCallback);
+#endif
 
   DmMotorInit(&g_standard_pitch_p1, kDmMotorTypeJ4310, kDmMotorModeMit,
               (uint32_t)kStandardPitchP1Id,
@@ -709,6 +988,9 @@ static void StandardGimbalPitchInit(void) {
   g_standard_pitch_switch_armed = false;
   g_standard_pitch_transition_fault = false;
   g_standard_pitch_transition_progress = 0.0f;
+  g_standard_pitch_transition_velocity = 0.0f;
+  g_standard_pitch_transition_start_p1 = 0.0f;
+  g_standard_pitch_transition_start_p2 = 0.0f;
   g_standard_pitch_hold_prev = false;
   g_standard_pitch_p1_cmd = 0.0f;
   g_standard_pitch_p2_cmd = 0.0f;
@@ -718,6 +1000,16 @@ static void StandardGimbalPitchInit(void) {
   g_standard_pitch_last_enable_tick = 0U;
   g_standard_pitch_p1_last_rx_tick = 0U;
   g_standard_pitch_p2_last_rx_tick = 0U;
+  g_standard_fold_align_active = false;
+  g_standard_fold_align_initialized = false;
+  g_standard_fold_align_detected = false;
+  g_standard_fold_align_start_tick = 0U;
+  g_standard_fold_align_duration_ms = 0U;
+  g_standard_fold_align_start_rel = 0.0f;
+  g_standard_fold_align_delta_rel = 0.0f;
+  g_standard_fold_align_commanded_delta = 0.0f;
+  g_standard_fold_align_last_command_tick = 0U;
+  g_standard_fold_align_rel_per_wz_sign = 1.0f;
 }
 
 // 云台 pitch 2 ms 周期：使能维护、SW1 折叠/展开、同步等枪口角过渡、
@@ -746,8 +1038,11 @@ static void StandardGimbalPitchUpdate(void) {
       g_standard_pitch_p2.state.error_code != 1U) {
     g_standard_pitch_mode = kStandardPitchModeIdle;
     g_standard_pitch_switch_armed = false;
+    g_standard_pitch_transition_velocity = 0.0f;
     g_standard_pitch_hold_prev = false;
     g_standard_pitch_initialized = false;  // 恢复后从实测角保持，不追旧目标。
+    g_standard_fold_align_active = false;
+    g_standard_fold_align_initialized = false;
     return;
   }
 
@@ -763,12 +1058,15 @@ static void StandardGimbalPitchUpdate(void) {
   bool dt7_online = Dt7FrameCount() > 0U &&
                     (uint32_t)(now - Dt7LastUpdateTick()) <=
                         (uint32_t)kStandardDt7OfflineTimeoutMs;
-  if (!dt7_online) {
-    // DT7 掉线：P1/P2 保持当前角，撤掉模式解锁。
+  if (!dt7_online || SwitchIsDown(g_dt7_object.rocker.sw2)) {
+    // DT7 掉线或 SW2 下位（整车停机）：P1/P2 保持当前角，撤掉模式解锁。
     g_standard_pitch_mode = kStandardPitchModeIdle;
     g_standard_pitch_switch_armed = false;
+    g_standard_pitch_transition_velocity = 0.0f;
     g_standard_pitch_p1_cmd = g_standard_pitch_p1.state.angle;
     g_standard_pitch_p2_cmd = g_standard_pitch_p2.state.angle;
+    g_standard_fold_align_active = false;
+    g_standard_fold_align_initialized = false;
   } else {
     bool sw_up = SwitchIsUp(g_dt7_object.rocker.sw1);
     bool sw_mid = SwitchIsMid(g_dt7_object.rocker.sw1);
@@ -784,9 +1082,12 @@ static void StandardGimbalPitchUpdate(void) {
             g_standard_pitch_mode == kStandardPitchModeUnfolding) {
           // 折叠前先回正：P1 保持展开位，P2 先回正前。
           g_standard_pitch_mode = kStandardPitchModeFoldingAlign;
+          StandardPitchStartTransition();
           g_standard_pitch_step_start_tick = now;
+          StandardFoldAlignStart(now);
         } else if (g_standard_pitch_mode == kStandardPitchModeIdle) {
           // 上电/故障恢复后位姿未知：先保持，下位只作为解锁。
+          g_standard_pitch_transition_velocity = 0.0f;
           g_standard_pitch_p1_cmd = g_standard_pitch_p1.state.angle;
           g_standard_pitch_p2_cmd = g_standard_pitch_p2.state.angle;
         }
@@ -801,33 +1102,34 @@ static void StandardGimbalPitchUpdate(void) {
             g_standard_pitch_mode == kStandardPitchModeFolding ||
             g_standard_pitch_mode == kStandardPitchModeFoldingAlign) {
           g_standard_pitch_mode = kStandardPitchModeUnfolding;
-          g_standard_pitch_transition_progress =
-              StandardPitchProgressFromP2();
+          StandardPitchStartTransition();
           g_standard_pitch_step_start_tick = now;
+          g_standard_fold_align_active = false;
+          g_standard_fold_align_initialized = false;
         }
       }
     }
 
-    if (g_standard_pitch_mode == kStandardPitchModeFolding ||
+    if (g_standard_pitch_mode == kStandardPitchModeFoldingAlign ||
+        g_standard_pitch_mode == kStandardPitchModeFolding ||
         g_standard_pitch_mode == kStandardPitchModeUnfolding) {
+      float target_p1 = 0.0f;
+      float target_p2 = 0.0f;
+      StandardPitchTransitionTargets(&target_p1, &target_p2);
       float delta_p1 =
-          fabsf(g_standard_pitch_p1_folded - g_standard_pitch_p1_unfolded);
+          fabsf(target_p1 - g_standard_pitch_transition_start_p1);
       float delta_p2 =
-          fabsf(g_standard_pitch_p2_collinear - g_standard_pitch_p2_forward);
+          fabsf(target_p2 - g_standard_pitch_transition_start_p2);
       float max_delta = fmaxf(delta_p1, delta_p2);
-      float s_rate = (max_delta > 1e-4f)
-                         ? kStandardPitchModeRateRadps / max_delta
-                         : 1.0f;
-      if (g_standard_pitch_mode == kStandardPitchModeFolding) {
-        g_standard_pitch_transition_progress += s_rate * dt;
-        if (g_standard_pitch_transition_progress > 1.0f) {
-          g_standard_pitch_transition_progress = 1.0f;
-        }
+      if (max_delta <= 1e-4f) {
+        g_standard_pitch_transition_progress = 1.0f;
+        g_standard_pitch_transition_velocity = 0.0f;
       } else {
-        g_standard_pitch_transition_progress -= s_rate * dt;
-        if (g_standard_pitch_transition_progress < 0.0f) {
-          g_standard_pitch_transition_progress = 0.0f;
-        }
+        float max_s_rate = kStandardPitchModeMaxRateRadps / max_delta;
+        float s_accel = kStandardPitchModeAccelRadps2 / max_delta;
+        StandardPitchTrapezoidStep(&g_standard_pitch_transition_progress,
+                                   &g_standard_pitch_transition_velocity,
+                                   1.0f, max_s_rate, s_accel, dt);
       }
     }
 
@@ -852,28 +1154,32 @@ static void StandardGimbalPitchUpdate(void) {
   float p2_desired = g_standard_pitch_p2_cmd;
   switch (g_standard_pitch_mode) {
     case kStandardPitchModeFoldingAlign:
-      // 折叠前回正：P1 保持展开，P2 收到正前。
-      p1_desired = g_standard_pitch_p1_unfolded;
-      p2_desired = g_standard_pitch_p2_forward;
-      break;
     case kStandardPitchModeFolding:
     case kStandardPitchModeUnfolding: {
+      float target_p1 = 0.0f;
+      float target_p2 = 0.0f;
+      StandardPitchTransitionTargets(&target_p1, &target_p2);
       float s = g_standard_pitch_transition_progress;
-      p1_desired = g_standard_pitch_p1_unfolded +
-                   s * (g_standard_pitch_p1_folded -
-                        g_standard_pitch_p1_unfolded);
-      p2_desired = g_standard_pitch_p2_forward +
-                   s * (g_standard_pitch_p2_collinear -
-                        g_standard_pitch_p2_forward);
+      p1_desired = g_standard_pitch_transition_start_p1 +
+                   s * (target_p1 - g_standard_pitch_transition_start_p1);
+      p2_desired = g_standard_pitch_transition_start_p2 +
+                   s * (target_p2 - g_standard_pitch_transition_start_p2);
+      g_standard_pitch_p1_cmd = p1_desired;
+      g_standard_pitch_p2_cmd = p2_desired;
       break;
     }
     case kStandardPitchModeFolded:
-      p1_desired = g_standard_pitch_p1_folded;
+      p1_desired = StandardPitchNearest2Pi(
+          g_standard_pitch_p1_folded, g_standard_pitch_p1_cmd);
       p2_desired = g_standard_pitch_p2_collinear;
+      g_standard_pitch_p1_cmd = p1_desired;
+      g_standard_pitch_p2_cmd = p2_desired;
       break;
     case kStandardPitchModeUnfolded:
-      p1_desired = g_standard_pitch_p1_unfolded;
+      p1_desired = StandardPitchNearest2Pi(
+          g_standard_pitch_p1_unfolded, g_standard_pitch_p1_cmd);
       p2_desired = g_standard_pitch_p2_cmd;
+      g_standard_pitch_p1_cmd = p1_desired;
       break;
     case kStandardPitchModeIdle:
     default:
@@ -881,15 +1187,6 @@ static void StandardGimbalPitchUpdate(void) {
       p2_desired = g_standard_pitch_p2_cmd;
       break;
   }
-
-  p1_desired =
-      StandardPitchNearest2Pi(p1_desired, g_standard_pitch_p1.state.angle);
-
-  const float step = kStandardPitchModeRateRadps * dt;
-  g_standard_pitch_p1_cmd +=
-      StandardClamp(p1_desired - g_standard_pitch_p1_cmd, -step, step);
-  g_standard_pitch_p2_cmd +=
-      StandardClamp(p2_desired - g_standard_pitch_p2_cmd, -step, step);
 
   bool p1_reached =
       fabsf(p1_desired - g_standard_pitch_p1.state.angle) <=
@@ -900,9 +1197,10 @@ static void StandardGimbalPitchUpdate(void) {
 
   switch (g_standard_pitch_mode) {
     case kStandardPitchModeFoldingAlign:
-      if (p1_reached && p2_reached) {
+      if (g_standard_pitch_transition_progress >= 1.0f && p1_reached &&
+          p2_reached) {
         g_standard_pitch_mode = kStandardPitchModeFolding;
-        g_standard_pitch_transition_progress = 0.0f;
+        StandardPitchStartTransition();
         g_standard_pitch_step_start_tick = now;
       }
       break;
@@ -910,10 +1208,11 @@ static void StandardGimbalPitchUpdate(void) {
       if (g_standard_pitch_transition_progress >= 1.0f && p1_reached &&
           p2_reached) {
         g_standard_pitch_mode = kStandardPitchModeFolded;
+        // 底盘对准由 Chassis 任务在到位后释放；若尚有微小偏差继续补齐。
       }
       break;
     case kStandardPitchModeUnfolding:
-      if (g_standard_pitch_transition_progress <= 0.0f && p1_reached &&
+      if (g_standard_pitch_transition_progress >= 1.0f && p1_reached &&
           p2_reached) {
         g_standard_pitch_mode = kStandardPitchModeUnfolded;
       }
@@ -929,8 +1228,11 @@ static void StandardGimbalPitchUpdate(void) {
           (uint32_t)kStandardPitchModeTimeoutMs) {
     g_standard_pitch_transition_fault = true;
     g_standard_pitch_mode = kStandardPitchModeIdle;
+    g_standard_pitch_transition_velocity = 0.0f;
     g_standard_pitch_p1_cmd = g_standard_pitch_p1.state.angle;
     g_standard_pitch_p2_cmd = g_standard_pitch_p2.state.angle;
+    g_standard_fold_align_active = false;
+    g_standard_fold_align_initialized = false;
   }
 
   g_standard_pitch_p1.state.given_angle = g_standard_pitch_p1_cmd;
@@ -942,9 +1244,11 @@ static void StandardGimbalPitchUpdate(void) {
 
   uint8_t data[8];
   DmMotorPackMit(&g_standard_pitch_p1, data);
-  FdcanTransmit(&hfdcan2, data, 8U, DmMotorTxId(&g_standard_pitch_p1));
+  FdcanTransmit(kStandardPitchCanHandle, data, 8U,
+                DmMotorTxId(&g_standard_pitch_p1));
   DmMotorPackMit(&g_standard_pitch_p2, data);
-  FdcanTransmit(&hfdcan2, data, 8U, DmMotorTxId(&g_standard_pitch_p2));
+  FdcanTransmit(kStandardPitchCanHandle, data, 8U,
+                DmMotorTxId(&g_standard_pitch_p2));
 }
 
 static float StandardEstimateChassisPower(void) {
@@ -1267,6 +1571,10 @@ static bool StandardIsSafeMode(void) {
   if (!StandardDt7IsOnline()) {
     return true;
   }
+  // 右拨杆 SW2 下位 = 整车停机（底盘、Yaw、发射、Pitch 自动动作全停）。
+  if (SwitchIsDown(g_dt7_object.rocker.sw2)) {
+    return true;
+  }
   return kStandardRemoteSwitchSafeModeEnabled != 0U &&
          SwitchIsDown(g_dt7_object.rocker.sw1);
 }
@@ -1438,9 +1746,9 @@ __attribute__((unused)) static void LegacyShootTaskLoop(void) {
 }
 
 // ============================================================================
-// 发射（正式）：FDCAN3（PD12 RX / PD13 TX）
-//   摩擦轮 M3508 #1：反馈 0x201，控制 0x200 第 1 路
-//   摩擦轮 M3508 #2：反馈 0x202，控制 0x200 第 2 路
+// 发射（正式）：当前与 Pitch 共用 FDCAN2；分离模式下用 FDCAN3
+//   摩擦轮 M3508 #3：反馈 0x203，控制 0x200 第 3 路（ESC ID 已改 3）
+//   摩擦轮 M3508 #4：反馈 0x204，控制 0x200 第 4 路（ESC ID 已改 4）
 //   拨弹盘 M2006 #5：反馈 0x205，控制 0x1FF 第 1 路
 // SW1 上位直接启动三个电机；中/下位停转；DT7 掉线自动停。
 // 拨弹盘转速持续接近 0 视为堵转：反转一小段时间退弹，再恢复正转。
@@ -1466,19 +1774,55 @@ static const float kStandardShootFeedReverseOmegaRadps = 300.0f;
 static const uint32_t kStandardShootFeedReverseMs = 300U;
 static const uint32_t kStandardShootFeedbackTimeoutMs = 100U;
 
+#if !kStandardPitchShootSharedCan
 static void StandardShootCanRxCallback(uint32_t std_id, uint8_t *rx_buffer) {
   if (rx_buffer == NULL) {
     return;
   }
-  if (std_id == 0x201U) {
+  if (std_id == 0x203U) {
     DjiMotorUpdate(&g_standard_shoot_friction[0], rx_buffer);
-  } else if (std_id == 0x202U) {
+  } else if (std_id == 0x204U) {
     DjiMotorUpdate(&g_standard_shoot_friction[1], rx_buffer);
   } else if (std_id == 0x205U) {
     DjiMotorUpdate(&g_standard_shoot_feed, rx_buffer);
     g_standard_shoot_feed_last_rx_tick = osKernelGetTickCount();
   }
 }
+#endif
+
+#if kStandardPitchShootSharedCan
+// 共用 FDCAN2 统一 RX：0x11/0x12 为 Pitch DM4310 反馈；0x203/0x204/0x205 为
+// 发射摩擦轮（ID3/4）/拨弹盘反馈。0x201/0x202 留给 Pitch DM 使能帧，无冲突。
+static void StandardPitchShootSharedRxCallback(uint32_t std_id,
+                                               uint8_t *rx_buffer) {
+  if (rx_buffer == NULL ||
+      g_fdcan_object[kStandardSharedMotorCanIndex].rx_header.DataLength !=
+          FDCAN_DLC_BYTES_8) {
+    return;
+  }
+  uint32_t now = osKernelGetTickCount();
+  if (std_id == (uint32_t)kStandardPitchP1MasterId &&
+      (rx_buffer[0] & 0x0FU) == (uint8_t)kStandardPitchP1Id) {
+    DmMotorUpdate(&g_standard_pitch_p1, rx_buffer);
+    g_standard_pitch_p1_last_rx_tick = now;
+    return;
+  }
+  if (std_id == (uint32_t)kStandardPitchP2MasterId &&
+      (rx_buffer[0] & 0x0FU) == (uint8_t)kStandardPitchP2Id) {
+    DmMotorUpdate(&g_standard_pitch_p2, rx_buffer);
+    g_standard_pitch_p2_last_rx_tick = now;
+    return;
+  }
+  if (std_id == 0x203U) {
+    DjiMotorUpdate(&g_standard_shoot_friction[0], rx_buffer);
+  } else if (std_id == 0x204U) {
+    DjiMotorUpdate(&g_standard_shoot_friction[1], rx_buffer);
+  } else if (std_id == 0x205U) {
+    DjiMotorUpdate(&g_standard_shoot_feed, rx_buffer);
+    g_standard_shoot_feed_last_rx_tick = now;
+  }
+}
+#endif
 
 static void StandardShootInit(void) {
   // 参数沿用旧发射模块。
@@ -1501,7 +1845,11 @@ static void StandardShootInit(void) {
       .integral_max = 6.103515625f,
   };
 
+#if kStandardPitchShootSharedCan
+  StandardPitchShootSharedCanInit();
+#else
   FdcanInit(&hfdcan3, StandardShootCanRxCallback);
+#endif
 
   DjiMotorInit(&g_standard_shoot_friction[0], kDjiMotorM3508,
                kDjiMotorModeSpeed, &m3508_speed_pid, NULL);
@@ -1578,15 +1926,18 @@ static void StandardShootUpdate(void) {
   DjiMotorCurrentCalculate(&g_standard_shoot_feed);
 
   uint8_t friction_tx_data[kStandardCanDataLength] = {0};
-  StandardPackDjiCurrents(&g_standard_shoot_friction[0],
-                          &g_standard_shoot_friction[1], NULL, NULL,
+  // 摩擦轮 ESC ID 为 3/4，对应 0x200 帧第 3/4 路。
+  StandardPackDjiCurrents(NULL, NULL, &g_standard_shoot_friction[0],
+                          &g_standard_shoot_friction[1],
                           friction_tx_data);
-  FdcanTransmit(&hfdcan3, friction_tx_data, kStandardCanDataLength, 0x200U);
+  FdcanTransmit(kStandardShootCanHandle, friction_tx_data,
+                kStandardCanDataLength, 0x200U);
 
   uint8_t feed_tx_data[kStandardCanDataLength] = {0};
   StandardPackDjiCurrents(&g_standard_shoot_feed, NULL, NULL, NULL,
                           feed_tx_data);
-  FdcanTransmit(&hfdcan3, feed_tx_data, kStandardCanDataLength, 0x1FFU);
+  FdcanTransmit(kStandardShootCanHandle, feed_tx_data,
+                kStandardCanDataLength, 0x1FFU);
 }
 
 // ============================================================================
@@ -1711,14 +2062,38 @@ void ChassisTaskLoop(void) {
       heading_available);
 
   bool safe = StandardIsSafeMode();
-  ChassisLinkSendCommand(translation.vx, translation.vy, wz, !safe,
-                         StandardAutoSpinIsEnabled(),
-                         translation.field_relative,
-                         translation.gimbal_relative);
+  // 小陀螺需要 Yaw 电机反向补偿保向；Pitch 非 Unfolded 时 Yaw 不允许相对转动，
+  // 因此折叠/展开过渡/Idle 状态下不发送自动自转位。
+  bool auto_spin = StandardAutoSpinIsEnabled() && StandardPitchYawAllowed();
 
-  float yaw_rate = StandardManualYawRate();
-  g_standard.gimbal.yaw_command_rate = safe ? 0.0f : yaw_rate;
-  ChassisLinkSendYawCommand(g_standard.gimbal.yaw_command_rate);
+  // SW1 折叠期间：底盘按最短路径、与 pitch 折叠同步转向 β_fold；云台通过
+  // 0x101 world_hold 保持世界航向，操作手平移/Yaw 输入暂时被覆盖为零。
+  bool fold_active = false;
+  float fold_wz = 0.0f;
+  if (!safe) {
+    bool fold_feedback_ok =
+        encoder_available && yaw_feedback.chassis_imu_ready;
+    fold_active = StandardFoldAlignChassisCommand(
+        yaw_feedback.angle, fold_feedback_ok, osKernelGetTickCount(),
+        &fold_wz);
+  } else {
+    g_standard_fold_align_active = false;
+    g_standard_fold_align_initialized = false;
+  }
+
+  if (fold_active) {
+    ChassisLinkSendCommand(0.0f, 0.0f, fold_wz, true, false, false, false);
+    g_standard.gimbal.yaw_command_rate = 0.0f;
+    ChassisLinkSendYawCommand(0.0f, true);
+  } else {
+    ChassisLinkSendCommand(translation.vx, translation.vy, wz, !safe,
+                           auto_spin,
+                           translation.field_relative,
+                           translation.gimbal_relative);
+    float yaw_rate = StandardManualYawRate();
+    g_standard.gimbal.yaw_command_rate = safe ? 0.0f : yaw_rate;
+    ChassisLinkSendYawCommand(g_standard.gimbal.yaw_command_rate, false);
+  }
 }
 
 // 发射任务钩子：覆盖 app_task.c 的 weak 空实现。

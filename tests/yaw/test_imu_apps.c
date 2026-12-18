@@ -12,9 +12,11 @@ static struct {struct {uint32_t imu_last_tick;float control_dt,yaw_angle,yaw_rat
   Bmi088Status imu_status;bool imu_ready;GimbalTranslationHeading translation_heading;}gimbal;}g_standard;
 static struct {uint32_t imu_last_tick;float control_dt,yaw_angle,yaw_rate;
   Bmi088Status imu_status;bool imu_ready;}g_chassis_app;
+static Bmi088YawObject g_chassis_imu_yaw;
 static uint32_t tick;
 enum {kChassisImuGyroZAxis=2,kStandardImuGyroZAxis=2};
-static const float kChassisImuYawRateSign=1,kStandardImuYawRateSign=1;
+static const float kChassisImuYawRateSign=1,kStandardImuYawRateSign=1,
+  kChassisImuYawRateScale=0.9988f;
 #define osKernelGetTickCount() tick
 #include "gimbal_imu_update.h"
 #include "chassis_imu_update.h"
@@ -44,19 +46,45 @@ static void TestG(void) {
 }
 static void TestC(void) {
   tick=10000;memset(&g_chassis_app,0,sizeof(g_chassis_app));
+  memset(&g_chassis_imu_yaw,0,sizeof(g_chassis_imu_yaw));
   Bmi088TestReset(&g_bmi088);g_chassis_app.imu_last_tick=tick;
-  g_imu_test.gyro[0]=200; // previously rejected as motion; now just read
+  Bmi088YawInit(&g_chassis_imu_yaw,tick,kChassisImuGyroZAxis,
+                kChassisImuYawRateSign);
+  // Motion during startup must not be learned as gyro bias.
+  g_imu_test.gyro[2]=200;
   for(int i=0;i<500;i++){
-    tick+=2;ChassisImuUpdate();assert(g_chassis_app.imu_ready);
+    tick+=2;ChassisImuUpdate();
+    assert(!g_chassis_app.imu_ready && g_chassis_app.yaw_rate==0.0f);
   }
-  assert(g_imu_test.polls==500 && g_imu_test.heats==500 && g_imu_test.commits==0);
+  assert(g_imu_test.polls==500 && g_imu_test.heats==500 &&
+         g_imu_test.commits==0);
   assert(fabsf(g_chassis_app.control_dt-0.002f)<1e-7f);
+  // Stationary window: default raw z bias 11 -> 0.011 rad/s must be learned.
+  g_imu_test.gyro[2]=11;
+  for(int i=0;i<600 && !g_chassis_app.imu_ready;i++){
+    tick+=2;ChassisImuUpdate();
+  }
+  assert(g_chassis_app.imu_ready && g_imu_test.commits==1);
+  assert(fabsf(g_bmi088.gyro_offset[2]-0.011f)<1e-5f);
+  assert(fabsf(g_chassis_app.yaw_rate)<1e-6f);
+  float angle0=g_chassis_app.yaw_angle;
+  // True motion is measured with calibrated bias subtracted; no re-learning.
+  g_imu_test.gyro[2]=111;
+  for(int i=0;i<50;i++){tick+=2;ChassisImuUpdate();assert(g_chassis_app.imu_ready);}
+  assert(fabsf(g_chassis_app.yaw_rate-0.1f*kChassisImuYawRateScale)<1e-6f);
+  assert(fabsf(g_chassis_app.yaw_angle-angle0-0.01f)<1e-4f);
+  assert(g_imu_test.commits==1);
+  // Read fault pauses heater, clears ready and rate; recovery needs a new window.
   g_imu_test.read_ok=false;tick+=2;ChassisImuUpdate();
-  assert(!g_chassis_app.imu_ready && g_chassis_app.yaw_rate==0 && g_imu_test.pauses==1);
-  g_imu_test.read_ok=true;tick+=2;ChassisImuUpdate();
-  assert(g_chassis_app.imu_ready && g_imu_test.commits==0); // no settle/window wait
+  assert(!g_chassis_app.imu_ready && g_chassis_app.yaw_rate==0.0f &&
+         g_imu_test.pauses>=1);
+  g_imu_test.read_ok=true;g_imu_test.gyro[2]=11;
+  for(int i=0;i<600 && !g_chassis_app.imu_ready;i++){
+    tick+=2;ChassisImuUpdate();
+  }
+  assert(g_chassis_app.imu_ready);
 }
 int main(void) {
   TestG();TestC();
-  puts("PASS: G estimator remains independent; C reads/heats immediately with no calibration window or motion rejection");
+  puts("PASS: G estimator remains independent; C calibrates stationary gyro bias, subtracts it from small-spin hold, rejects motion windows and recovers from read faults");
 }

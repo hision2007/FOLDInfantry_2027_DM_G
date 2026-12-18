@@ -63,19 +63,22 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/gimbal_translation_config.h"
   "#pragma once\n${GIMBAL_SIGN_DECLARATION}\n")
 # Keep the diagnostic sensor axis/sign tied to the real chassis application.
 file(STRINGS "${CHASSIS}/Skywalker/Application/Src/app_robot.c" CHASSIS_IMU_CONFIG_LINES
-  REGEX "^(enum [{] kChassisImuGyroZAxis|static const float kChassisImuYawRateSign)")
+  REGEX "^(enum [{] kChassisImuGyroZAxis|static const float kChassisImuYawRateSign|static const float kChassisImuYawRateScale)")
 list(LENGTH CHASSIS_IMU_CONFIG_LINES CHASSIS_IMU_CONFIG_COUNT)
-if(NOT CHASSIS_IMU_CONFIG_COUNT EQUAL 2)
-  message(FATAL_ERROR "Expected the production C translation IMU axis/sign")
+if(NOT CHASSIS_IMU_CONFIG_COUNT EQUAL 3)
+  message(FATAL_ERROR "Expected the production C translation IMU axis/sign/scale")
 endif()
 list(GET CHASSIS_IMU_CONFIG_LINES 0 CHASSIS_IMU_AXIS_DECLARATION)
 list(GET CHASSIS_IMU_CONFIG_LINES 1 CHASSIS_IMU_SIGN_DECLARATION)
+list(GET CHASSIS_IMU_CONFIG_LINES 2 CHASSIS_IMU_SCALE_DECLARATION)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/chassis_translation_config.h"
-  "#pragma once\n${CHASSIS_IMU_AXIS_DECLARATION}\n${CHASSIS_IMU_SIGN_DECLARATION}\n")
+  "#pragma once\n${CHASSIS_IMU_AXIS_DECLARATION}\n${CHASSIS_IMU_SIGN_DECLARATION}\n${CHASSIS_IMU_SCALE_DECLARATION}\n")
 extract_functions(chassis_functions.h "${CHASSIS}/Skywalker/Application/Src/app_robot.c"
-  ChassisClamp ChassisYawKeepEnabled ChassisYawTransmit ChassisStop ChassisGetYawEncoderRelativeAngle ChassisControl ChassisTaskInit ChassisTaskLoop)
+  ChassisClamp ChassisYawKeepEnabled ChassisYawTransmit ChassisStop ChassisGetYawEncoderRelativeAngle ChassisCaptureYawEncoderZero ChassisControl ChassisTaskInit ChassisTaskLoop)
 extract_functions(gimbal_functions.h "${ROOT}/Skywalker/Application/Src/app_robot.c"
-  StandardClamp StandardPitchFeedbackAlive StandardPitchNearest2Pi StandardPitchProgressFromP2
+  StandardClamp StandardPitchFeedbackAlive StandardPitchNearest2Pi
+  StandardPitchTrapezoidStep StandardPitchStartTransition StandardPitchTransitionTargets
+  StandardFoldAlignStart
   StandardGimbalPitchUpdate StandardPitchYawAllowed StandardManualYawRate)
 extract_functions(calibration_function.h "${ROOT}/Skywalker/Device/Src/dev_bmi088.c"
   Bmi088CalibrateGyroOffset Bmi088HeaterPause Bmi088HeaterDisable)
@@ -128,7 +131,8 @@ add_test(NAME shared_imu_runtime_source COMMAND ${CMAKE_COMMAND} -E compare_file
 add_test(NAME shared_bmi088_header COMMAND ${CMAKE_COMMAND} -E compare_files
  "${ROOT}/Skywalker/Device/Inc/dev_bmi088.h" "${CHASSIS}/Skywalker/Device/Inc/dev_bmi088.h")
 extract_functions(gimbal_publication.h "${ROOT}/Skywalker/Application/Src/app_robot.c"
-  StandardClamp StandardRcNormalize StandardPitchYawAllowed StandardManualYawRate ChassisTaskLoop)
+  StandardClamp StandardWrapPi StandardRcNormalize StandardPitchYawAllowed
+  StandardFoldAlignChassisCommand StandardManualYawRate ChassisTaskLoop)
 add_executable(test_gimbal_publication test_gimbal_publication.c
  "${ROOT}/Skywalker/Algorithm/Src/alg_gimbal_translation.c")
 target_include_directories(test_gimbal_publication PRIVATE "${CMAKE_CURRENT_BINARY_DIR}"
@@ -141,8 +145,8 @@ add_test(NAME gimbal_publication_real_functions COMMAND test_gimbal_publication)
 
 # Exercise actual sensor samples and actual dial input, not injected headings/rates.
 extract_functions(g_imu_direction_publication.h "${ROOT}/Skywalker/Application/Src/app_robot.c"
-  StandardClamp StandardRcNormalize StandardApplyDeadband StandardChassisYawRateCommand
-  StandardPitchYawAllowed StandardManualYawRate ChassisTaskLoop)
+  StandardClamp StandardWrapPi StandardRcNormalize StandardApplyDeadband StandardChassisYawRateCommand
+  StandardPitchYawAllowed StandardFoldAlignChassisCommand StandardManualYawRate ChassisTaskLoop)
 extract_functions(chassis_translation_control.h "${CHASSIS}/Skywalker/Application/Src/app_robot.c"
   ChassisClamp ChassisGetYawEncoderRelativeAngle ChassisControl)
 add_executable(test_g_imu_direction_pipeline test_g_imu_direction_pipeline.c

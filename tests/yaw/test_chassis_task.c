@@ -11,11 +11,11 @@
 #include <math.h>
 typedef struct {struct {float given_omega,given_current;struct {float error_sum;}speed_loop;}state;} TestWheel;
 static struct {DmMotor yaw;YawEncoder yaw_encoder;TestWheel wheel[4];uint32_t yaw_last_rx_tick,yaw_reenable_tick;
-  bool yaw_fault_latched,imu_ready;float yaw_rate,yaw_angle,control_dt;}g_chassis_app;
+  bool yaw_encoder_zeroed,yaw_fault_latched,imu_ready;float yaw_rate,yaw_angle,control_dt;}g_chassis_app;
 typedef struct {bool enable,auto_spin,field_relative,gimbal_relative;float vx,vy,wz;} ChassisCommand;
-typedef struct {float yaw_rate;} ChassisYawCommand; // no permission field
+typedef struct {float yaw_rate;bool world_hold;} ChassisYawCommand; // no permission field
 static uint32_t tick,masked;
-static bool c_online,y_online,c_enable,c_auto_spin;
+static bool c_online,y_online,c_enable,c_auto_spin,y_world_hold;
 static float requested_rate=0.5f,tx;
 static int enable_frames,imu_init_calls,hfdcan1,hfdcan3;
 static bool last_was_zero;
@@ -23,8 +23,9 @@ enum {kChassisMotorCount=4,kChassisCanDataLength=8,kChassisWheelCommandId=512,
   kChassisDmFeedbackTimeoutMs=100,kChassisDmEnableRetryPeriodMs=100,
   kChassisYawSetVelocityMode=0,kChassisControlPeriodMs=2,kChassisYawEncoderMaxGapMs=300U};
 static const float kChassisYawDirectionSign=-1,kChassisYawMaxRadps=9,kChassisYawMaxAccelRadps2=40,
-  kChassisYawEncoderZeroAngleRad=0.0f,kChassisYawEncoderDirectionSign=1.0f,
-  kChassisYawEncoderReductionRatio=1.0f;
+  kChassisFoldReferenceYawRad=2.589119f,kChassisYawEncoderZeroAngleRad=0.0f,
+  kChassisYawEncoderDirectionSign=1.0f,kChassisYawEncoderReductionRatio=1.0f,
+  kChassisYawEncoderRangeToleranceRad=1e-3f;
 #define osKernelGetTickCount() tick
 #define __get_PRIMASK() masked
 #define __disable_irq() (masked=1U)
@@ -47,7 +48,7 @@ static float wheel_targets[4];
 #define DjiMotorCurrentCalculate(motor) ((void)(motor))
 #define ChassisPackWheelCurrents(data) ((void)(data))
 static bool ChassisLinkGetCommand(ChassisCommand *c){*c=(ChassisCommand){.enable=c_enable,.auto_spin=c_auto_spin};return c_online;}
-static bool ChassisLinkGetYawCommand(ChassisYawCommand *y){y->yaw_rate=requested_rate;return y_online;}
+static bool ChassisLinkGetYawCommand(ChassisYawCommand *y){y->yaw_rate=requested_rate;y->world_hold=y_world_hold;return y_online;}
 static void ChassisInitMotors(void){
   DmMotorInit(&g_chassis_app.yaw,kDmMotorTypeJ4310,kDmMotorModeVelocity,3,0x13);
   YawEncoderConfig cfg={.position_max=g_chassis_app.yaw.limits.position_max,
@@ -185,6 +186,13 @@ static void TestAutoSpinYawCompensation(void) {
   g_chassis_app.yaw.state.given_omega=0.0f;
   ChassisTaskLoop();assert(tx==0.0f);
 
+  // v4 world_hold without auto_spin: zero operator rate cancels chassis rotation.
+  c_auto_spin=false;y_world_hold=true;requested_rate=0.0f;g_chassis_app.yaw_rate=4.0f;
+  g_chassis_app.yaw.state.given_omega=0.0f;
+  for(int i=0;i<100;i++)ChassisTaskLoop();
+  assert(fabsf(tx-4.0f)<1e-4f);
+  y_world_hold=false;
+
   // Small-spin mode: zero operator rate cancels measured +6 rad/s chassis spin.
   c_auto_spin=true;requested_rate=0.0f;g_chassis_app.yaw_rate=6.0f;
   g_chassis_app.yaw.state.given_omega=0.0f;
@@ -214,8 +222,38 @@ static void TestAutoSpinYawCompensation(void) {
   g_chassis_app.yaw.state.given_omega=3.0f;
   ChassisTaskLoop();assert(tx==0.0f);
   g_chassis_app.yaw_fault_latched=false;
-  c_auto_spin=false;requested_rate=0.0f;g_chassis_app.yaw_rate=0.0f;
+  c_auto_spin=false;y_world_hold=false;requested_rate=0.0f;g_chassis_app.yaw_rate=0.0f;
   puts("PASS: small-spin gimbal world-heading compensation, trim addition, clamp and fault fallback");
+}
+
+static void TestBootAutoZero(void){
+  const float pi=3.14159265358979323846f;
+  YawEncoderConfig cfg={.position_max=g_chassis_app.yaw.limits.position_max,
+    .zero_angle=0.0f,.direction=1.0f,.reduction_ratio=1.0f,.max_gap_ms=300U};
+  YawEncoderInit(&g_chassis_app.yaw_encoder,&cfg);
+  g_chassis_app.yaw_encoder_zeroed=false;
+  const float raw=-2.978f;
+  // Invalid/out-of-range first frames must not capture the zero point.
+  assert(!ChassisCaptureYawEncoderZero(raw,8U));
+  assert(!ChassisCaptureYawEncoderZero(NAN,1U));
+  assert(!ChassisCaptureYawEncoderZero(13.0f,1U));
+  assert(!g_chassis_app.yaw_encoder_zeroed);
+  assert(ChassisCaptureYawEncoderZero(raw,1U));
+  assert(g_chassis_app.yaw_encoder_zeroed);
+  float expected_zero=raw-kChassisFoldReferenceYawRad;
+  assert(fabsf(g_chassis_app.yaw_encoder.config.zero_angle-expected_zero)<1e-5f);
+  // Only the first valid frame changes the zero point.
+  assert(!ChassisCaptureYawEncoderZero(raw+1.0f,1U));
+  assert(fabsf(g_chassis_app.yaw_encoder.config.zero_angle-expected_zero)<1e-5f);
+  tick=50000U;
+  assert(YawEncoderUpdate(&g_chassis_app.yaw_encoder,raw,1U,tick));
+  assert(fabsf(g_chassis_app.yaw_encoder.relative_angle-kChassisFoldReferenceYawRad)<1e-4f);
+  tick+=2U;
+  assert(YawEncoderUpdate(&g_chassis_app.yaw_encoder,raw+0.1f,1U,tick));
+  float moved=fabsf(remainderf(g_chassis_app.yaw_encoder.relative_angle-
+      kChassisFoldReferenceYawRad,2.0f*pi)-0.1f);
+  assert(moved<1e-4f);
+  puts("PASS: boot auto-zero captures first valid DM feedback at folded reference beta_fold");
 }
 
 int main(void){
@@ -257,5 +295,6 @@ int main(void){
   TestGImuThroughRealWheelControl();
   TestYawEncoderThroughRealWheelControl();
   TestAutoSpinYawCompensation();
+  TestBootAutoZero();
   puts("PASS: power-on enable, direct joint speed without IMU/Yaw permit, immediate zero, faults/timeouts, wheel frames");
 }
