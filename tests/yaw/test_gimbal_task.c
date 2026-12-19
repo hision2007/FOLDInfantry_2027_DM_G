@@ -34,6 +34,7 @@ static DmMotor g_standard_pitch_p1,g_standard_pitch_p2;
 static uint32_t g_standard_pitch_p1_last_rx_tick,g_standard_pitch_p2_last_rx_tick,
  g_standard_pitch_start_tick,g_standard_pitch_last_enable_tick,g_standard_pitch_step_start_tick;
 static bool g_standard_pitch_switch_armed,g_standard_pitch_hold_prev,
+ g_standard_pitch_hold_latched,
  g_standard_pitch_initialized,g_standard_pitch_transition_fault;
 static float g_standard_pitch_p1_cmd,g_standard_pitch_p2_cmd,g_standard_pitch_transition_progress;
 static float g_standard_pitch_transition_velocity,g_standard_pitch_transition_start_p1,
@@ -105,6 +106,7 @@ static void TestPitchStateMachineSmooth(void) {
   g_standard_pitch_initialized=true;
   g_standard_pitch_switch_armed=true;
   g_standard_pitch_hold_prev=false;
+  g_standard_pitch_hold_latched=false;
   g_standard_pitch_transition_fault=false;
   g_standard_pitch_transition_velocity=0.0f;
   g_standard_pitch_mode=kStandardPitchModeUnfolded;
@@ -167,7 +169,8 @@ static void TestPitchStateMachineSmooth(void) {
   g_standard_pitch_start_tick=tick;g_standard_pitch_last_enable_tick=tick;
   g_standard_pitch_step_start_tick=tick;
   g_standard_pitch_initialized=true;g_standard_pitch_switch_armed=true;
-  g_standard_pitch_hold_prev=false;g_standard_pitch_transition_velocity=0.0f;
+  g_standard_pitch_hold_prev=false;g_standard_pitch_hold_latched=false;
+  g_standard_pitch_transition_velocity=0.0f;
   g_standard_pitch_mode=kStandardPitchModeUnfolded;
   g_standard_pitch_p1_cmd=g_standard_pitch_p1_unfolded;
   g_standard_pitch_p2_cmd=g_standard_pitch_p2_up_limit;
@@ -200,14 +203,48 @@ static void TestPitchStateMachineSmooth(void) {
   g_standard_pitch_p2_cmd=-1.5f;
   g_standard_pitch_p1.state.angle=2.3f;
   g_standard_pitch_p2.state.angle=-1.4f;
+  g_standard_pitch_hold_latched=false;
   g_dt7_object.rocker.sw2=2; // down = stop
   g_dt7_object.rocker.sw1=3;
   StandardGimbalPitchUpdate();
   assert(g_standard_pitch_mode==kStandardPitchModeIdle);
   assert(!g_standard_pitch_switch_armed);
   assert(g_standard_pitch_p1_cmd==2.3f && g_standard_pitch_p2_cmd==-1.4f);
+  assert(g_standard_pitch_p1.state.given_angle==2.3f &&
+         g_standard_pitch_p2.state.given_angle==-1.4f);
+  // 锁存目标固定：外部实际角变化时仍保持原目标，由 MIT kp/kd 主动锁住。
+  tick+=2U;remote_tick=tick;
+  g_standard_pitch_p1_last_rx_tick=tick;g_standard_pitch_p2_last_rx_tick=tick;
+  g_standard_pitch_p1.state.angle=2.1f;
+  g_standard_pitch_p2.state.angle=-1.6f;
+  StandardGimbalPitchUpdate();
+  assert(g_standard_pitch_mode==kStandardPitchModeIdle);
+  assert(g_standard_pitch_p1_cmd==2.3f && g_standard_pitch_p2_cmd==-1.4f);
+  assert(g_standard_pitch_p1.state.given_angle==2.3f &&
+         g_standard_pitch_p2.state.given_angle==-1.4f);
+
+  // DT7 掉线（无遥控器/无指令）同样锁存一次并保持，不跟随实测角。
+  tick=50000U;remote_tick=tick-200U;
+  g_standard_pitch_p1_last_rx_tick=tick;g_standard_pitch_p2_last_rx_tick=tick;
+  g_standard_pitch_p1.state.error_code=1U;g_standard_pitch_p2.state.error_code=1U;
+  g_standard_pitch_initialized=true;g_standard_pitch_hold_latched=false;
+  g_standard_pitch_mode=kStandardPitchModeUnfolded;
+  g_standard_pitch_p1.state.angle=1.2f;g_standard_pitch_p2.state.angle=-0.8f;
+  g_dt7_object.rocker.sw1=3;g_dt7_object.rocker.sw2=3;
+  StandardGimbalPitchUpdate();
+  assert(g_standard_pitch_mode==kStandardPitchModeIdle);
+  assert(g_standard_pitch_p1_cmd==1.2f && g_standard_pitch_p2_cmd==-0.8f);
+  assert(g_standard_pitch_p1.state.given_angle==1.2f &&
+         g_standard_pitch_p2.state.given_angle==-0.8f);
+  tick+=2U;remote_tick=tick-200U;
+  g_standard_pitch_p1_last_rx_tick=tick;g_standard_pitch_p2_last_rx_tick=tick;
+  g_standard_pitch_p1.state.angle=1.0f;g_standard_pitch_p2.state.angle=-0.7f;
+  StandardGimbalPitchUpdate();
+  assert(g_standard_pitch_p1_cmd==1.2f && g_standard_pitch_p2_cmd==-0.8f);
+  assert(g_standard_pitch_p1.state.given_angle==1.2f &&
+         g_standard_pitch_p2.state.given_angle==-0.8f);
   g_dt7_object.rocker.sw2=3;
-  puts("PASS: SW2 down holds pitch and disarms");
+  puts("PASS: SW2 down / DT7 offline latches and actively holds P1/P2");
 }
 
 int main(void){

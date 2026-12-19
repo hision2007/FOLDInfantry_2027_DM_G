@@ -126,7 +126,7 @@ static const float kStandardPitchOffsetRad = -1.66286434f;
 static const float kStandardPitchSpeedLpfAlpha = 0.25f;  // 2ms 采样 ≈27Hz 截止
 static const float kStandardPitchSpeedErrorDeadbandRadps = 0.16f;
 static const float kStandardBulletFeedOmegaRadps = 500.0f;
-static const float kStandardFrictionOmegaRadps = 800.0f;
+static const float kStandardFrictionOmegaRadps = 400.0f;
 static const float kStandardDefaultChassisPowerW = 100.0f;
 
 // M3508底盘功率估计参数，保留旧车测试得到的基础模型。
@@ -275,6 +275,9 @@ static float g_standard_pitch_transition_start_p1;
 static float g_standard_pitch_transition_start_p2;
 static uint32_t g_standard_pitch_step_start_tick;
 static bool g_standard_pitch_hold_prev;
+// 无遥控/停机保持锁存：进入无指令状态时只捕获一次当前实际角作为 MIT 目标，
+// 之后固定目标由 kp/kd 主动锁住，不再每拍把目标跟到实际角（那样等于没刚度）。
+static bool g_standard_pitch_hold_latched;
 static float g_standard_pitch_p1_cmd;
 static float g_standard_pitch_p2_cmd;
 static uint32_t g_standard_pitch_start_tick;
@@ -992,6 +995,7 @@ static void StandardGimbalPitchInit(void) {
   g_standard_pitch_transition_start_p1 = 0.0f;
   g_standard_pitch_transition_start_p2 = 0.0f;
   g_standard_pitch_hold_prev = false;
+  g_standard_pitch_hold_latched = false;
   g_standard_pitch_p1_cmd = 0.0f;
   g_standard_pitch_p2_cmd = 0.0f;
   g_standard_pitch_initialized = false;
@@ -1040,6 +1044,7 @@ static void StandardGimbalPitchUpdate(void) {
     g_standard_pitch_switch_armed = false;
     g_standard_pitch_transition_velocity = 0.0f;
     g_standard_pitch_hold_prev = false;
+    g_standard_pitch_hold_latched = false;
     g_standard_pitch_initialized = false;  // 恢复后从实测角保持，不追旧目标。
     g_standard_fold_align_active = false;
     g_standard_fold_align_initialized = false;
@@ -1059,15 +1064,20 @@ static void StandardGimbalPitchUpdate(void) {
                     (uint32_t)(now - Dt7LastUpdateTick()) <=
                         (uint32_t)kStandardDt7OfflineTimeoutMs;
   if (!dt7_online || SwitchIsDown(g_dt7_object.rocker.sw2)) {
-    // DT7 掉线或 SW2 下位（整车停机）：P1/P2 保持当前角，撤掉模式解锁。
+    // DT7 掉线或 SW2 下位（整车停机）：进入时锁存一次当前实际角，之后
+    // 固定目标主动锁住 P1/P2（MIT kp/kd），不再每拍跟随实测角。
+    if (!g_standard_pitch_hold_latched) {
+      g_standard_pitch_p1_cmd = g_standard_pitch_p1.state.angle;
+      g_standard_pitch_p2_cmd = g_standard_pitch_p2.state.angle;
+      g_standard_pitch_hold_latched = true;
+    }
     g_standard_pitch_mode = kStandardPitchModeIdle;
     g_standard_pitch_switch_armed = false;
     g_standard_pitch_transition_velocity = 0.0f;
-    g_standard_pitch_p1_cmd = g_standard_pitch_p1.state.angle;
-    g_standard_pitch_p2_cmd = g_standard_pitch_p2.state.angle;
     g_standard_fold_align_active = false;
     g_standard_fold_align_initialized = false;
   } else {
+    g_standard_pitch_hold_latched = false;
     bool sw_up = SwitchIsUp(g_dt7_object.rocker.sw1);
     bool sw_mid = SwitchIsMid(g_dt7_object.rocker.sw1);
     bool sw_down = SwitchIsDown(g_dt7_object.rocker.sw1);
